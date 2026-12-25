@@ -16,7 +16,7 @@
  * quelle que soit la cadence.
  */
 
-var ADR_VERSION = '1.0.2';
+var ADR_VERSION = '1.1.0';
 var ADR_TPS = 254016000000;
 var ADR_state = null;
 
