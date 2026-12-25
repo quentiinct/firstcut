@@ -1,7 +1,11 @@
-/* Scenarios de decoupe sur la timeline simulee. Lancer : cscript //nologo tests\jsx\run.wsf */
+/* Scenarios de decoupe sur la timeline simulee. Lancer : cscript //nologo tests\jsx\run.wsf
+ * Une part seulement, pour en lancer plusieurs a la fois : ... run.wsf 1/4 */
+
+var T_part = WScript.Arguments.length ? String(WScript.Arguments(0)).split('/') : ['1', '1'];
+var T_index = 0;
 
 var T_fso = new ActiveXObject('Scripting.FileSystemObject');
-var T_tmp = T_fso.GetSpecialFolder(2).Path + '\\firstcut-plan-test.txt';
+var T_tmp = T_fso.GetSpecialFolder(2).Path + '\\firstcut-plan-test-' + T_part[0] + '.txt';
 var T_pass = 0;
 var T_fail = 0;
 var T_current = '';
@@ -54,7 +58,9 @@ function T_run(p) {
 }
 
 function T_scenario(name, fn) {
+    if (T_index++ % Number(T_part[1]) !== Number(T_part[0]) - 1) return;
     T_current = name;
+    var started = new Date().getTime();
     MOCK.resetConfig();
     var before = T_fail;
     try {
@@ -64,7 +70,8 @@ function T_scenario(name, fn) {
         WScript.Echo('  ECHEC [' + name + '] exception : ' + (e.message || e));
     }
     T_check(MOCK.errors.length === 0, 'erreurs du simulateur : ' + MOCK.errors.join(' ; '));
-    WScript.Echo((T_fail === before ? 'ok   ' : 'KO   ') + name);
+    var ms = new Date().getTime() - started;
+    WScript.Echo((T_fail === before ? 'ok   ' : 'KO   ') + name + (ms >= 1000 ? '  (' + (ms / 1000).toFixed(1) + ' s)' : ''));
 }
 
 var SIL = [[0, 59], [120, 179], [300, 360]];
@@ -556,7 +563,7 @@ T_scenario('zoom : plan vide ou autre sequence refuses', function () {
 
 // =========================================================== B-ROLL
 
-var T_dir = T_fso.GetSpecialFolder(2).Path + '\\';
+var T_dir = T_fso.GetSpecialFolder(2).Path + '\\firstcut-test-' + T_part[0] + '-';
 var T_vid = T_dir + 'adr broll video.mp4';
 var T_img = T_dir + 'adr-broll-photo.jpg';
 (function () {
@@ -1018,6 +1025,354 @@ function T_groupsByOverlap(refs) {
         }
     }
 })();
+
+// ============================================ coupe native (commande Extraire)
+
+/** Rush lie V1 + V2 + A1 + A2, trois silences, commande Extraire disponible. */
+function T_nativeSetup(extract) {
+    MOCK.install(30, { V: [[[0, 1800]], [[0, 1800]]], A: [[[0, 1800]], [[0, 1800]]] });
+    MOCK.config.extract = extract;
+    MOCK.calls.extract = 0;
+    MOCK.config.razorLinks = 'break';
+    // deux cameras differentes : la source distingue V1 de V2
+    MOCK.seq.videoTracks[1]._items[0].node = 'cam2';
+    MOCK.seq.videoTracks[1]._rebuild();
+    T_linkTogether('rush', [['V', 0, 0], ['V', 1, 0], ['A', 0, 0], ['A', 1, 0]]);
+}
+
+var T_mark0 = MOCK.mark;
+var T_NATIVE_REFS = [['V', 0], ['V', 1], ['A', 0], ['A', 1]];
+
+function T_allTracks(expected, what) {
+    for (var i = 0; i < T_NATIVE_REFS.length; i++) {
+        var r = T_NATIVE_REFS[i];
+        var tr = r[0] === 'V' ? MOCK.seq.videoTracks[r[1]] : MOCK.seq.audioTracks[r[1]];
+        T_eq(tr.frames(), expected, what + ' ' + r[0] + (r[1] + 1));
+    }
+}
+
+function T_logHas(finish, re) {
+    return re.test(finish.log.join('\n'));
+}
+
+T_scenario('natif : une action par silence, liens gardes, ni rasoir ni reliaison', function () {
+    T_nativeSetup('ok');
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_check(r.finish && r.finish.ok, 'finish : ' + (r.finish && r.finish.error));
+    T_allTracks('0-61 61-182 182-1622', 'coupe');
+    T_eq(MOCK.calls.extract, 3, 'une extraction par silence');
+    T_eq(MOCK.calls.razor + MOCK.calls.remove + MOCK.calls.move, 0, 'aucune action piste par piste');
+    T_eq((MOCK.calls.link || 0) + (MOCK.calls.unlink || 0), 0, 'aucune liaison ni deliaison');
+    T_eq(T_groupsByPosition(T_NATIVE_REFS), 'ok', 'chaque morceau lie a ses vis-a-vis');
+    T_eq(r.finish.mismatch, 0, 'controle final');
+    T_eq(r.finish.extracted, 3, 'silences extraits');
+    T_check(Math.abs(r.finish.removedSeconds - 178 / 30) < 1e-9, 'duree retiree');
+});
+
+T_scenario('natif : pistes ciblees et points d entree / sortie remis comme avant', function () {
+    T_nativeSetup('ok');
+    T_run({ mode: 'delete', A: SIL });
+    T_eq([MOCK.seq.videoTracks[0]._targeted, MOCK.seq.videoTracks[1]._targeted, MOCK.seq.audioTracks[1]._targeted].join(), 'true,false,false', 'ciblage');
+    T_eq(MOCK.seq._in + ' ' + MOCK.seq._out, '-400000 -400000', 'aucun point pose');
+
+    T_nativeSetup('ok');
+    MOCK.seq._in = 90 / 30;
+    MOCK.seq._out = 600 / 30;
+    var r = T_run({ mode: 'delete', A: [[120, 179], [300, 360]], outFrame: 600 });
+    T_check(r.finish.ok && r.finish.outMoved, 'sortie recalee');
+    T_check(Math.abs(MOCK.seq._in - 90 / 30) < 1e-9 && Math.abs(MOCK.seq._out - (600 - 119) / 30) < 1e-9, 'zone : ' + MOCK.seq._in + ' ' + MOCK.seq._out);
+});
+
+T_scenario('natif : points arrondis a l echantillon 48 kHz (29,97 i/s) -> coupe a l image pres', function () {
+    T_nativeSetup('ok');
+    var tb = 8475667200; // 29,97 i/s
+    var refs = [MOCK.seq.videoTracks, MOCK.seq.audioTracks];
+    MOCK.seq._tb = tb;
+    MOCK.seq.timebase = String(tb);
+    for (var g = 0; g < 2; g++) {
+        for (var i = 0; i < 2; i++) {
+            refs[g][i]._items[0].e = 1800 * tb;
+            refs[g][i]._rebuild();
+        }
+    }
+    MOCK.config.marksFloored = true;
+    var r = T_run({ mode: 'delete', A: [[121, 178], [301, 361]] });
+    T_check(r.finish && r.finish.ok, 'finish : ' + (r.finish && r.finish.error));
+    T_allTracks('0-121 121-244 244-1683', 'coupe');
+    T_eq(MOCK.calls.razor, 0, 'reste en natif');
+    T_eq(MOCK.calls.undo || 0, 0, 'aucune image perdue en route');
+});
+
+T_scenario('natif : points impossibles a poser juste -> piste par piste', function () {
+    T_nativeSetup('ok');
+    MOCK.mark = (function (old) {
+        return function (sec) { return sec > 0 ? sec - 0.001 : old(sec); };
+    })(T_mark0);
+    MOCK.config.qeMarksDead = true;
+    var r = T_run({ mode: 'delete', A: SIL });
+    MOCK.mark = T_mark0;
+    T_check(r.finish && r.finish.ok, 'finish : ' + (r.finish && r.finish.error));
+    T_eq(MOCK.calls.extract || 0, 0, 'rien extrait');
+    T_allTracks('0-61 61-182 182-1622', 'coupe');
+});
+
+T_scenario('natif : Extraire sans effet -> piste par piste, rien d annule', function () {
+    T_nativeSetup('dead');
+    var r = T_run({ mode: 'delete', A: SIL, backup: true });
+    T_check(r.finish && r.finish.ok, 'finish : ' + (r.finish && r.finish.error));
+    T_allTracks('0-61 61-182 182-1622', 'coupe');
+    T_eq(MOCK.calls.undo || 0, 0, 'aucune annulation (elle toucherait la sauvegarde)');
+    T_eq(T_groupsByPosition(T_NATIVE_REFS), 'ok', 'liens');
+    T_eq(MOCK.seq.videoTracks[1]._targeted, false, 'ciblage remis');
+    T_check(T_logHas(r.finish, /coupe native/), 'journal');
+});
+
+T_scenario('natif : Extraire oublie une piste -> annule, puis piste par piste', function () {
+    T_nativeSetup('partial');
+    var r = T_run({ mode: 'delete', A: SIL, backup: true });
+    T_check(r.finish && r.finish.ok, 'finish : ' + (r.finish && r.finish.error));
+    T_eq(MOCK.calls.undo, 1, 'une annulation');
+    T_allTracks('0-61 61-182 182-1622', 'coupe');
+    T_eq(app.project.sequences.numSequences, 2, 'sauvegarde conservee');
+});
+
+T_scenario('natif : piste oubliee qui finit au milieu d un silence -> vu tout de suite', function () {
+    // A2 finit dans le silence 300-360 : son nombre de clips ne change pas
+    MOCK.install(30, { V: [[[0, 1800]]], A: [[[0, 1800]], [[0, 330]]] });
+    MOCK.config.extract = 'partial';
+    MOCK.calls.extract = MOCK.calls.undo = 0;
+    var r = T_run({ mode: 'delete', A: SIL.concat([[900, 950]]) });
+    T_check(r.finish.ok, 'finish : ' + r.finish.error);
+    T_eq(MOCK.calls.extract + ' ' + MOCK.calls.undo, '2 1', 'deuxieme extraction annulee aussitot');
+    T_eq(MOCK.seq.audioTracks[1].frames(), '0-61 61-182', 'A2');
+    T_eq(r.finish.mismatch, 0, 'controle final');
+});
+
+T_scenario('natif : annulation impossible -> arret explicite', function () {
+    T_nativeSetup('partial');
+    MOCK.config.undoDead = true;
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_check(r.finish && !r.finish.ok, 'echec declare');
+    T_eq(r.finish.code, 'UNDO_UNEXPECTED', 'code');
+    T_eq(MOCK.calls.razor + MOCK.calls.remove, 0, 'rien d autre n est tente');
+    T_check(r.finish.modified === true, 'la timeline est declaree modifiee');
+});
+
+T_scenario('natif : panne en cours de route -> la suite piste par piste, total juste', function () {
+    T_nativeSetup('late');
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_check(r.finish && r.finish.ok, 'finish : ' + (r.finish && r.finish.error));
+    T_eq(r.finish.extracted, 2, 'deux silences extraits avant la panne');
+    T_allTracks('0-61 61-182 182-1622', 'coupe');
+    T_check(Math.abs(r.finish.removedSeconds - 178 / 30) < 1e-9, 'duree retiree');
+    T_eq(T_groupsByPosition(T_NATIVE_REFS), 'ok', 'liens');
+});
+
+T_scenario('natif : interruption -> montage synchrone, reglages remis', function () {
+    T_nativeSetup('ok');
+    T_writePlan({ mode: 'delete', A: SIL });
+    T_check(eval('(' + ADR_begin(T_tmp) + ')').ok, 'begin');
+    while (!ADR_state.extracted) adr_unit(ADR_state);
+    var fin = eval('(' + ADR_cancel() + ')');
+    T_check(!fin.ok && fin.code === 'CANCELLED', 'annulation rendue comme telle');
+    var ref = MOCK.seq.videoTracks[0].frames();
+    T_allTracks(ref, 'pistes identiques');
+    T_eq(MOCK.seq.videoTracks[1]._targeted, false, 'ciblage remis');
+    T_eq(MOCK.seq._in, -400000, 'point d entree remis');
+    T_check(fin.modified === true, 'la timeline est declaree modifiee');
+});
+
+T_scenario('natif : piste a trous, titre dans un silence, clips deja coupes', function () {
+    MOCK.install(30, { V: [[[0, 120], [120, 900], [900, 1800]], [[130, 170], [150 + 170, 380], [500, 560]]], A: [[[0, 1800]], [[340, 350]]] });
+    MOCK.config.extract = 'ok';
+    var r = T_run({ mode: 'delete', A: SIL.concat([[900, 950]]) });
+    T_check(r.finish && r.finish.ok, 'finish : ' + (r.finish && r.finish.error));
+    T_eq(MOCK.seq.videoTracks[0].frames(), '0-61 61-182 182-722 722-1572', 'V1');
+    T_eq(MOCK.seq.videoTracks[1].frames(), '182-202 322-382', 'V2');
+    T_eq(MOCK.seq.audioTracks[1].frames(), '', 'A2');
+    T_eq(r.finish.mismatch, 0, 'controle final');
+    T_eq(MOCK.calls.razor, 0, 'reste en natif');
+});
+
+T_scenario('natif : piste verrouillee ignoree', function () {
+    T_nativeSetup('ok');
+    MOCK.seq.audioTracks[1]._locked = true;
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_check(r.finish && r.finish.ok, 'finish');
+    T_eq(MOCK.seq.audioTracks[1].frames(), '0-1800', 'A2 non touchee');
+    T_eq(MOCK.seq.videoTracks[1].frames(), '0-61 61-182 182-1622', 'V2');
+});
+
+T_scenario('natif : Extraire casse les liens -> ils sont retablis', function () {
+    T_nativeSetup('ok');
+    MOCK.config.extractLinks = 'break';
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_check(r.finish && r.finish.ok, 'finish');
+    T_eq(T_groupsByPosition(T_NATIVE_REFS), 'ok', 'liens');
+});
+
+T_scenario('la timeline n est declaree intacte que si rien n a change', function () {
+    T_nativeSetup('dead');
+    MOCK.config.razorDead = true;
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_eq(r.finish.code + ' ' + r.finish.modified, 'RAZOR_FAILED false', 'ni Extraire ni rasoir');
+    T_check(/Rien n a ete supprime/.test(r.finish.error), 'message : ' + r.finish.error);
+
+    T_nativeSetup('late');
+    MOCK.config.razorDead = true;
+    r = T_run({ mode: 'delete', A: SIL });
+    T_eq(r.finish.code + ' ' + r.finish.modified, 'RAZOR_FAILED true', 'deux silences deja partis');
+    T_check(!/Rien n a ete supprime/.test(r.finish.error) && /2 silence/.test(r.finish.error), 'message : ' + r.finish.error);
+
+    T_nativeSetup('ok');
+    T_writePlan({ mode: 'delete', A: SIL });
+    ADR_begin(T_tmp);
+    T_check(eval('(' + ADR_cancel() + ')').modified === false, 'annule avant de commencer');
+});
+
+T_scenario('natif : points d entree / sortie remis malgre un Premiere capricieux', function () {
+    T_nativeSetup('ok');
+    MOCK.config.marksClamp = true;
+    MOCK.seq._in = 90 / 30;
+    MOCK.seq._out = 1500 / 30;
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_check(r.finish.ok && !r.finish.marksLost, 'finish');
+    T_eq(MOCK.seq._in * 30 + ' ' + MOCK.seq._out * 30, '90 1500', 'zone de l utilisateur');
+
+    T_nativeSetup('ok');
+    MOCK.config.marksNoUnset = true;
+    r = T_run({ mode: 'delete', A: SIL });
+    T_eq(MOCK.seq._in, 0, 'point impossible a retirer : debut de la sequence');
+    T_check(r.finish.ok && !r.finish.marksLost, 'zone = toute la sequence');
+
+    T_nativeSetup('ok');
+    T_writePlan({ mode: 'delete', A: SIL });
+    ADR_begin(T_tmp);
+    while (ADR_state.phase === 'scan' || ADR_state.ni >= 0) adr_unit(ADR_state);
+    MOCK.config.qeMarksDead = true;
+    MOCK.seq.setInPoint = MOCK.seq.setOutPoint = function () {};
+    while (ADR_state.phase !== 'done') adr_unit(ADR_state);
+    r = eval('(' + ADR_finish() + ')');
+    T_check(r.ok && r.marksLost === true, 'points non remis : signale');
+});
+
+T_scenario('liens interrompus : le nombre de morceaux restants est juste', function () {
+    // V1 n'a que deux titres, la camera principale est sur V2
+    MOCK.install(30, { V: [[[70, 80], [200, 210]], [[0, 1800]]], A: [[[0, 1800]]] });
+    MOCK.seq.videoTracks[0]._items[0].node = 'titre';
+    MOCK.seq.videoTracks[0]._items[1].node = 'titre';
+    MOCK.seq.videoTracks[0]._rebuild();
+    MOCK.config.razorLinks = 'pairs';
+    T_linkTogether('rush', [['V', 1, 0], ['A', 0, 0]]);
+    T_writePlan({ mode: 'delete', A: SIL });
+    ADR_begin(T_tmp);
+    while (ADR_state.linkOk < 2) adr_unit(ADR_state);
+    var fin = eval('(' + ADR_cancel() + ')');
+    T_eq(fin.linkSkipped, 1, 'trois morceaux de camera, deux deja controles');
+});
+
+T_scenario('natif : reserve au mode supprimer', function () {
+    var modes = ['delete_keep_spaces', 'keep', 'mute'];
+    for (var i = 0; i < modes.length; i++) {
+        T_nativeSetup('ok');
+        T_check(T_run({ mode: modes[i], A: SIL }).finish.ok, modes[i]);
+        T_eq(MOCK.calls.extract || 0, 0, modes[i] + ' : pas d extraction');
+    }
+});
+
+T_scenario('natif : long rush, 400 silences sur 4 pistes -> 400 actions', function () {
+    var sil = [];
+    var f = 30;
+    for (var i = 0; i < 400; i++) {
+        sil.push([f, f + 20 + (i % 7)]);
+        f += 20 + (i % 7) + 45 + (i % 11);
+    }
+    MOCK.install(30, { V: [[[0, f + 100]], [[0, f + 100]]], A: [[[0, f + 100]], [[0, f + 100]]] });
+    MOCK.config.extract = 'ok';
+    var r = T_run({ mode: 'delete', A: sil });
+    T_check(r.finish && r.finish.ok && r.finish.mismatch === 0, 'finish');
+    T_eq(MOCK.calls.extract + ' ' + (MOCK.calls.razor + MOCK.calls.remove + MOCK.calls.move), '400 0', 'actions');
+    T_eq(MOCK.seq.audioTracks[1].frames(), MOCK.seq.videoTracks[0].frames(), 'pistes identiques');
+});
+
+// ================================================ corrections du rapport de bugs
+
+T_scenario('J-cut : image et son decales -> morceaux non relies entre eux', function () {
+    var razor = ['break', 'pairs'];
+    for (var i = 0; i < razor.length; i++) {
+        MOCK.install(30, { V: [[[0, 900]]], A: [[[0, 900]]] });
+        MOCK.config.razorLinks = razor[i];
+        MOCK.config.extract = 'ok';
+        MOCK.calls.link = 0;
+        T_linkTogether('rush', [['V', 0, 0], ['A', 0, 0]]);
+        var r = T_run({ mode: 'delete', A: [[120, 180], [300, 360]], V: [[132, 192], [312, 372]] });
+        T_check(r.finish && r.finish.ok, 'finish');
+        T_eq(MOCK.calls.link, 0, 'aucune liaison (rasoir ' + razor[i] + ')');
+        T_eq(MOCK.calls.extract || 0, 0, 'Extraire ne convient pas : une seule plage pour toutes les pistes');
+        T_check(r.finish.linksOff === true, 'signale au panneau');
+    }
+});
+
+T_scenario('liens deja casses par le rasoir : relies sans deliaison globale', function () {
+    MOCK.install(30, { V: [[[0, 1800]]], A: [[[0, 1800]]] });
+    MOCK.config.razorLinks = 'break';
+    T_linkTogether('rush', [['V', 0, 0], ['A', 0, 0]]);
+    var r = T_run({ mode: 'delete', A: SIL });
+    T_eq(T_pairsExact([0]), 'ok', 'liens');
+    T_eq(MOCK.calls.unlink || 0, 0, 'aucune deliaison');
+    T_eq(r.finish.relinkFailed, 0, 'aucun echec');
+});
+
+T_scenario('garder : coupes manquantes signalees', function () {
+    MOCK.install(30, { V: [[[0, 900]]], A: [[[0, 900]]] });
+    var n = 0;
+    var old = MockTrack.prototype._razor;
+    MockTrack.prototype._razor = function (tick) { if (++n !== 4) old.call(this, tick); };
+    var r = T_run({ mode: 'keep', A: [[100, 200], [300, 400]] });
+    MockTrack.prototype._razor = old;
+    T_check(r.finish.ok, 'va au bout');
+    T_check(r.finish.mismatch > 0, 'ecart signale');
+});
+
+T_scenario('zoom : calque d effets repere', function () {
+    MOCK.install(30, LAYOUT_Z);
+    T_setClip('V', 1, 0, { adjust: true });
+    var l = eval('(' + ADZ_listClips('0,1') + ')');
+    T_eq(l.tracks[0].clips[0].adjust + ' ' + l.tracks[1].clips[0].adjust, 'false true', 'adjust');
+});
+
+T_scenario('zoom : valeurs ignorees par Premiere -> echec signale', function () {
+    var cases = [[0, 0, 0, 60, 115, 115], [0, 0, 0, 60, 100, 120]];
+    for (var i = 0; i < cases.length; i++) {
+        MOCK.install(30, LAYOUT_Z);
+        MOCK.config.valuesIgnored = true;
+        var r = T_zoom([cases[i]]);
+        T_eq(r.finish.applied + '/' + r.finish.failed, '0/1', 'cas ' + i);
+    }
+});
+
+T_scenario('zoom fixe refuse : l echelle et la position d origine sont remises', function () {
+    MOCK.install(30, LAYOUT_Z);
+    MOCK.config.valuesClamp = 110;
+    var r = T_zoom([[0, 0, 0, 60, 130, 130]]);
+    T_eq(r.finish.applied + '/' + r.finish.failed, '0/1', 'echec signale');
+    T_eq(T_scale(0, 0)._value, 100, 'echelle d origine');
+});
+
+T_scenario('journal au fil de l eau : les nouvelles lignes sortent avec chaque etape', function () {
+    MOCK.install(30, { V: [[[0, 900]]], A: [[[0, 900]]] });
+    T_writePlan({ mode: 'delete', A: SIL });
+    ADR_begin(T_tmp);
+    var lines = [];
+    var st;
+    do {
+        st = eval('(' + ADR_step(5) + ')');
+        lines = lines.concat(st.log || []);
+    } while (!st.finished);
+    var fin = eval('(' + ADR_finish() + ')');
+    T_eq(lines.join('|'), fin.log.slice(0, lines.length).join('|'), 'ni trou ni doublon');
+    T_check(lines.length >= 6, 'lignes recues : ' + lines.length);
+});
 
 // ============================================================== POV
 

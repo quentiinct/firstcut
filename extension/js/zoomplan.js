@@ -169,8 +169,9 @@
       for (var c = 0; c < src.length; c++) {
         var clip = src[c];
         var status = 'keep';
-        // un clip desactive (camera non retenue par POV) ne se voit pas : on ne le compte pas
-        if (!inScope(clip, sections, mode) || clip.disabled === true) status = 'out';
+        // un clip desactive (camera non retenue par POV) ne se voit pas, et un calque
+        // d'effets agrandirait tout ce qu'il recouvre : on ne les compte pas
+        if (!inScope(clip, sections, mode) || clip.disabled === true || clip.adjust === true) status = 'out';
         else if (clip.motion === false) status = 'nomotion';
         else if (clip.animated) status = 'animated';
         else if (clip.e - clip.s < minTicks) status = 'short';

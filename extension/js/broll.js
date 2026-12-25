@@ -877,18 +877,9 @@
         if (!begin.ok) throw new Error(begin.error || 'Préparation impossible.');
         started = true;
         $('btn-cancel').classList.remove('hidden');
-        var loop = function () {
-          if (ctx.state.cancel) return ctx.call('ADB_cancel');
-          return ctx.call('ADB_step', ['250']).then(function (st) {
-            if (!st.ok) return ctx.call('ADB_cancel');
-            ctx.setProgress(st.total ? st.done / st.total : null, 'Pose des B-rolls · ' + st.done + ' / ' + st.total);
-            if (st.finished) return ctx.call('ADB_finish');
-            return new Promise(function (r) {
-              setTimeout(r, 10);
-            }).then(loop);
-          });
-        };
-        return loop();
+        return ctx.drive('ADB', function (st) {
+          ctx.setProgress(st.total ? st.done / st.total : null, 'Pose des B-rolls · ' + st.done + ' / ' + st.total);
+        }, begin.backupName);
       })
       .then(function (fin) {
         var backup = fin.backupName ? '\nSauvegarde intacte dans le projet : « ' + fin.backupName + ' ».' : '';
@@ -899,13 +890,11 @@
           : (fin.failed ? fin.applied + ' B-roll(s) posé(s) sur ' + fin.total + ' · ' + fin.failed + ' échec(s)\n' + (fin.notes || []).slice(0, 4).join('\n')
             : 'Terminé. ' + fin.applied + ' B-roll' + (fin.applied > 1 ? 's posés' : ' posé') + ' sur V' + (track + 1) + '.');
         showResult(kind, text + where + backup);
-        var file = ctx.writeLogFile(fin.log || []);
-        ctx.log((fin.log || []).concat(file ? ['journal : ' + file] : []));
         if (kind !== 'ok') $('log-card').open = true;
       })
       .catch(function (e) {
         if (e && e.message) {
-          showResult('error', e.message + (started ? '' : '\nRien n\'a été posé.'));
+          showResult('error', e.message + ctx.errorHint(e, started));
           ctx.log('B-roll impossible : ' + e.message);
         }
       })

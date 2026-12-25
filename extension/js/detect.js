@@ -17,6 +17,11 @@
   'use strict';
 
   var FLOOR_DB = -120;
+  // Un micro peu amplifie peut parler vers -70 dB : les seuils descendent jusque-la.
+  var MIN_LEVEL_DB = -80;
+  var MUTE_MESSAGE =
+    'L\'audio exporté par Premiere est entièrement muet : vérifie que les pistes choisies ont du son dans la zone ' +
+    'et qu\'aucune transcription ni export n\'est en cours, puis réessaie.';
 
   var DEFAULTS = {
     noiseLevel: -29,
@@ -328,7 +333,7 @@
    * sur l'apercu.
    */
   function suggestNoiseLevel(env) {
-    var LO = -80;
+    var LO = MIN_LEVEL_DB;
     var HI = 0;
     var BINS = 160;
     var hist = new Array(BINS);
@@ -376,7 +381,46 @@
       }
     }
     var level = LO + (((first + last) / 2 + 1) / BINS) * (HI - LO);
-    return Math.round(Math.min(-10, Math.max(-60, level)));
+    return Math.round(Math.min(-10, Math.max(MIN_LEVEL_DB, level)));
+  }
+
+  /**
+   * Fait correspondre le WAV a la zone a analyser.
+   * `zoneExport` : on a demande a Premiere la zone entree-sortie seulement.
+   * Sinon (ou si Premiere a tout exporte quand meme), on recoupe la zone dans
+   * le fichier de la sequence entiere.
+   */
+  function alignEnvelope(wav, range, seqEndFrame, zoneExport) {
+    var fps = range.fps;
+    var want = (range.endFrame - range.startFrame) / fps;
+    var seqDur = seqEndFrame / fps;
+    var dZone = Math.abs(wav.durationSec - want);
+    var dAll = Math.abs(wav.durationSec - seqDur);
+    // malgre la zone demandee, Premiere a pu exporter toute la sequence
+    var zoneOnly = zoneExport && !(dAll < dZone && dAll < Math.max(0.5, seqDur * 0.02));
+    var expected = zoneOnly ? want : seqDur;
+    var offset = zoneOnly ? 0 : range.startFrame / fps;
+    var note = '';
+    // un export trop court (Premiere occupe ailleurs) ferait passer sa fin pour du silence
+    if (expected - wav.durationSec > 1 || Math.abs(wav.durationSec - expected) > Math.max(0.5, expected * 0.02)) {
+      note =
+        'Durée exportée inattendue (' + seconds(wav.durationSec) + ' au lieu de ' + seconds(expected) +
+        ') : vérifie l\'aperçu avant de couper.';
+    }
+    var i0 = Math.min(wav.peaks.length, Math.round(offset / wav.hopSec));
+    var i1 = Math.min(wav.peaks.length, i0 + Math.ceil(want / wav.hopSec));
+    return { hopSec: wav.hopSec, peaks: wav.peaks.subarray(i0, i1), audioOffset: offset, note: note };
+  }
+
+  function seconds(sec) {
+    return (Math.round(sec * 10) / 10).toFixed(1).replace('.', ',') + ' s';
+  }
+
+  /** Rien au-dessus du niveau le plus bas reglable : export vide, tout passerait pour du silence. */
+  function isMute(env) {
+    var limit = fromDb(MIN_LEVEL_DB);
+    for (var i = 0; i < env.peaks.length; i++) if (env.peaks[i] > limit) return false;
+    return true;
   }
 
   /**
@@ -406,6 +450,10 @@
     SILENCE_MODES: SILENCE_MODES,
     TRANSITIONS: TRANSITIONS,
     FLOOR_DB: FLOOR_DB,
+    MIN_LEVEL_DB: MIN_LEVEL_DB,
+    MUTE_MESSAGE: MUTE_MESSAGE,
+    isMute: isMute,
+    alignEnvelope: alignEnvelope,
     toDb: toDb,
     fromDb: fromDb,
     normalizeParams: normalizeParams,

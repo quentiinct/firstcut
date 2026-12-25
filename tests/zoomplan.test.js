@@ -131,3 +131,12 @@ test('clips desactives (camera non retenue par POV) : ni zoomes ni comptes dans 
   assert.deepStrictEqual(r.items.map((x) => x.i), [0, 2, 4, 6]);
   assert.strictEqual(r.stats.inScope, 4);
 });
+
+test('un calque d\'effets n\'est ni zoome ni compte', () => {
+  const Z = require('../extension/js/zoomplan.js');
+  const clip = (i, extra) => ({ i, s: i * Z.TPS * 2, e: (i + 1) * Z.TPS * 2, motion: true, ...extra });
+  const tracks = [{ index: 0, clips: [clip(0), clip(1, { adjust: true }), clip(2)] }];
+  const p = Z.buildPlan(tracks, [[0, 100 * Z.TPS]], 'all', { ...Z.DEFAULTS, freqMin: 1, freqMax: 1 }, 1);
+  assert.deepStrictEqual(p.items.map((it) => it.i), [0, 2]);
+  assert.strictEqual(p.stats.inScope, 2);
+});

@@ -680,7 +680,7 @@
     if (fin.failed) extra.push(fin.failed + ' échec(s)');
     var notes = fin.notes && fin.notes.length ? '\n' + fin.notes.slice(0, 4).join('\n') : '';
     if (fin.code === 'CANCELLED') {
-      return { kind: 'error', text: 'Interrompu : ' + fin.applied + ' zoom(s) déjà posé(s). Annule dans Premiere (Ctrl+Z) ou repars de la sauvegarde.' + backup };
+      return { kind: 'error', text: 'Interrompu : ' + fin.applied + ' zoom(s) déjà posé(s).' + global.ADCutReport.stateHint(fin) };
     }
     if (fin.failed) {
       return {
@@ -728,30 +728,18 @@
         if (!begin.ok) throw new Error(begin.error || 'Préparation impossible.');
         started = true;
         $('btn-cancel').classList.remove('hidden');
-        var loop = function () {
-          if (ctx.state.cancel) return ctx.call('ADZ_cancel');
-          return ctx.call('ADZ_step', ['250']).then(function (st) {
-            if (!st.ok) return ctx.call('ADZ_cancel');
-            ctx.setProgress(st.total ? st.done / st.total : null, 'Pose des zooms · ' + st.done + ' / ' + st.total);
-            if (st.finished) return ctx.call('ADZ_finish');
-            return new Promise(function (resolve) {
-              setTimeout(resolve, 10);
-            }).then(loop);
-          });
-        };
-        return loop();
+        return ctx.drive('ADZ', function (st) {
+          ctx.setProgress(st.total ? st.done / st.total : null, 'Pose des zooms · ' + st.done + ' / ' + st.total);
+        }, begin.backupName);
       })
       .then(function (fin) {
         var res = describe(fin);
-        var lines = (fin.log || []).slice();
-        var file = ctx.writeLogFile(lines);
-        ctx.log(lines.concat(file ? ['journal : ' + file] : []));
         showResult(res.kind, res.text);
         if (res.kind !== 'ok') $('log-card').open = true;
       })
       .catch(function (e) {
         if (e && e.message) {
-          showResult('error', e.message + (started ? '' : '\nAucun zoom n\'a été posé.'));
+          showResult('error', e.message + ctx.errorHint(e, started));
           ctx.log('Zoom impossible : ' + e.message);
         }
       })

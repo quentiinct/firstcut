@@ -57,7 +57,7 @@ clips sélectionnés. Avant chaque modification, ta séquence est dupliquée.
 
 ```powershell
 .\install.ps1 -ActiverModeDebug     # copie extension\ dans Premiere
-node --test tests/                   # détection, plans, transcription
+node --test tests/*.test.js          # détection, plans, transcription
 cscript //nologo tests\jsx\run.wsf   # logique Premiere sur une timeline simulée
 .\installer\build.ps1               # fabrique dist\FirstCut-Setup-<version>.exe
 ```

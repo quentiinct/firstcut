@@ -42,7 +42,7 @@ foreach ($v in $versionsCsxs) {
 }
 
 # Ancien nom du panneau : on le retire pour ne pas l'avoir en double dans Premiere.
-$ancien = Join-Path $env:APPDATA 'AdobeCEPextensionscom.autoderush.ppro'
+$ancien = Join-Path $env:APPDATA 'Adobe\CEP\extensions\com.autoderush.ppro'
 if (Test-Path $ancien) {
     Remove-Item -Recurse -Force $ancien -Confirm:$false
     Write-Host "Ancienne version retiree : $ancien"

@@ -15,6 +15,7 @@
   var P = global.ADPovPlan;
   var ZP = global.ADZoomPlan;
   var W = global.ADWav;
+  var Report = global.ADCutReport;
   var TPS = 254016000000;
 
   var STAGES = [
@@ -191,9 +192,14 @@
     return w;
   }
 
+  /** Mode de coupe de la recette : celui que l'ecran affiche. « Garder » et « Rendre muet » n'y sont pas proposes. */
+  function silenceMode() {
+    return ctx.store.params.silences === 'delete_keep_spaces' ? 'delete_keep_spaces' : 'delete';
+  }
+
   function renderSilences(body) {
     var p = ctx.store.params;
-    body.appendChild(field('Bruit', numInput(p.noiseLevel, { min: -60, max: 0, step: 1 }, function (v) {
+    body.appendChild(field('Bruit', numInput(p.noiseLevel, { min: D.MIN_LEVEL_DB, max: 0, step: 1 }, function (v) {
       ctx.store.params.noiseLevel = v;
       ctx.store.params = D.normalizeParams(ctx.store.params);
       save();
@@ -210,7 +216,7 @@
       op.textContent = o[1];
       mode.appendChild(op);
     });
-    mode.value = p.silences === 'delete_keep_spaces' ? 'delete_keep_spaces' : 'delete';
+    mode.value = silenceMode();
     mode.addEventListener('change', function () {
       ctx.store.params.silences = mode.value;
       save();
@@ -316,26 +322,13 @@
 
   // ------------------------------------------------------------- execution
 
-  function sleep(ms) {
-    return new Promise(function (r) {
-      setTimeout(r, ms);
-    });
-  }
-
   /** Deroule begin / step / finish d'un outil Premiere, avec progression. */
   function runSteps(prefix, planPath, label, phases) {
     return ctx.call(prefix + '_begin', [planPath]).then(function (begin) {
       if (!begin.ok) throw new Error(begin.error || 'Préparation impossible.');
-      var loop = function () {
-        if (ctx.state.cancel) return ctx.call(prefix + '_cancel');
-        return ctx.call(prefix + '_step', ['250']).then(function (st) {
-          if (!st.ok) return ctx.call(prefix + '_cancel');
-          ctx.setProgress(st.total ? st.done / st.total : null, label + ' · ' + ((phases && phases[st.phase]) || '') + (st.total > 1 ? ' ' + st.done + ' / ' + st.total : ''));
-          if (st.finished) return ctx.call(prefix + '_finish');
-          return sleep(10).then(loop);
-        });
-      };
-      return loop();
+      return ctx.drive(prefix, function (st) {
+        ctx.setProgress(st.total ? st.done / st.total : null, label + ' · ' + ((phases && phases[st.phase]) || '') + (st.total > 1 ? ' ' + st.done + ' / ' + st.total : ''));
+      }, begin.backupName);
     });
   }
 
@@ -383,10 +376,10 @@
       })
       .then(function (env) {
         removeFile(wav);
-        var offset = zoneExport ? 0 : range.startFrame / range.fps;
-        var i0 = Math.min(env.peaks.length, Math.round(offset / env.hopSec));
-        var i1 = Math.min(env.peaks.length, i0 + Math.ceil(dur / env.hopSec));
-        return { hopSec: env.hopSec, peaks: env.peaks.subarray(i0, i1) };
+        // pas d'apercu ici : sur un export douteux, on s'arrete avant de couper
+        var part = D.alignEnvelope(env, range, f.endFrame, zoneExport);
+        if (part.note) throw new Error(label + ' : ' + part.note.replace(/ : vérifie.*$/, '') + '. Attends la fin des transcriptions ou exports en cours dans Premiere, puis relance.');
+        return { hopSec: part.hopSec, peaks: part.peaks };
       });
   }
 
@@ -404,8 +397,9 @@
 
   // ---- etape 1 : silences
   function stageSilences(z, backup, report) {
-    var p = ctx.store.params;
+    var p = Object.assign({}, ctx.store.params, { silences: silenceMode() });
     return zoneEnvelope(z, z.tracks, 0.005, 'Silences').then(function (env) {
+      if (D.isMute(env)) throw new Error('Silences : ' + D.MUTE_MESSAGE);
       var plan = D.detectSections(env, z.sections[0].startFrame, z.sections, p, z.f.fps);
       if (!plan.audio.length) {
         report.silences = 'aucun silence trouvé';
@@ -421,18 +415,25 @@
         lines.push('A ' + s.startFrame + ' ' + s.endFrame);
       });
       var path = writePlan('express-silences', lines);
-      return runSteps('ADR', path, 'Silences', { razor: 'coupes', remove: 'retrait', move: 'resserrement', verify: 'contrôle', relink: 'liens', link: 'liens' })
+      return runSteps('ADR', path, 'Silences', { extract: 'découpe', razor: 'coupes', remove: 'retrait', move: 'resserrement', verify: 'contrôle', relink: 'liens', link: 'liens' })
         .then(function (fin) {
           removeFile(path);
-          if (!fin.ok) throw new Error('Silences : ' + (fin.error || 'contrôle final en écart, recette arrêtée'));
-          report.silences = plan.stats.count + ' silences, ' + (Math.round(fin.removedSeconds * 10) / 10).toString().replace('.', ',') + ' s retirées';
+          if (!fin.ok) throw stopError('Silences : ' + (fin.error || 'découpe arrêtée'), fin);
+          if (fin.mismatch) {
+            throw stopError('Silences : le contrôle final relève ' + fin.mismatch + ' écart(s) entre la timeline et le plan, recette arrêtée.\n' +
+              (fin.mismatchNotes || []).slice(0, 4).join('\n'), fin);
+          }
+          if (fin.linkSkipped) throw stopError('Silences : découpe terminée, liens image / son interrompus, recette arrêtée', fin);
+          report.silences = plan.stats.count + ' silences, ' + (Math.round(fin.removedSeconds * 10) / 10).toString().replace('.', ',') + ' s retirées' +
+            (fin.relinkFailed ? ' · ' + fin.relinkFailed + ' lien(s) image / son non rétabli(s)' : '') +
+            (fin.marksLost ? ' · points d\'entrée / sortie à vérifier' : '') +
+            Report.straysLine(fin).replace('\n', ' · ');
           var removed = plan.params.silences === 'delete' ? plan.audio : [];
           var sections = z.sections.map(function (s) {
             return { startFrame: shiftFrame(s.startFrame, removed), endFrame: shiftFrame(s.endFrame, removed) };
           }).filter(function (s) {
             return s.endFrame - s.startFrame >= 1;
           });
-          ctx.log(fin.log || []);
           return { sections: sections, modified: true, backupName: fin.backupName };
         });
     });
@@ -498,11 +499,10 @@
       var path = writePlan('express-pov', lines);
       return runSteps('ADP', path, 'POV', { razor: 'coupes', toggle: 'caméras', verify: 'contrôle' }).then(function (fin) {
         removeFile(path);
-        ctx.log(fin.log || []);
         if (!fin.ok && (fin.code === 'CANCELLED' || fin.code === 'RAZOR_FAILED' || (!fin.enabled && !fin.disabled && fin.code))) {
-          throw new Error('POV : ' + (fin.error || 'arrêt'));
+          throw stopError('POV : ' + (fin.error || 'arrêt'), fin);
         }
-        report.pov = switches + ' changements de plan' + (fin.ok ? '' : ' (avec écarts, voir le journal)');
+        report.pov = switches + ' changements de plan' + (fin.ok ? '' : ' (avec écarts, voir le journal)') + Report.straysLine(fin).replace('\n', ' · ');
         return fin;
       });
     });
@@ -531,12 +531,19 @@
       var path = writePlan('express-zoom', lines);
       return runSteps('ADZ', path, 'Zoom', {}).then(function (fin) {
         removeFile(path);
-        ctx.log(fin.log || []);
-        if (fin.code === 'CANCELLED') throw new Error('Zoom interrompu.');
+        if (fin.code === 'CANCELLED') throw stopError('Zoom interrompu : ' + fin.applied + ' zoom(s) déjà posé(s).', fin);
         report.zoom = fin.applied + ' zooms posés' + (fin.failed ? ', ' + fin.failed + ' échecs' : '');
         return fin;
       });
     });
+  }
+
+  /** Erreur qui arrete la recette, avec l'etat de la timeline rendu par l'hote. */
+  function stopError(message, fin) {
+    var e = new Error(message);
+    e.changed = fin.modified !== false;
+    e.backupName = fin.backupName;
+    return e;
   }
 
   function backupName(z) {
@@ -550,6 +557,7 @@
     var report = {};
     var backupLeft = S().backup;
     var backupName0 = '';
+    var changed = false; // une etape terminee a deja modifie la sequence
     status = {};
     stages.forEach(function (st) {
       status[st.id] = { state: 'wait', text: 'en attente' };
@@ -571,6 +579,12 @@
       }
       zone.info = r.info;
       zone.f = r.f;
+      return S().silences ? ctx.confirmLocked(silenceMode()) : true;
+    }).then(function (go) {
+      if (go) return;
+      var e = new Error('');
+      e.declined = true;
+      throw e;
     });
 
     stages.forEach(function (st) {
@@ -585,7 +599,10 @@
             if (st.id === 'silences' && out) zone.sections = out.sections;
             if (out && out.backupName && !backupName0) backupName0 = out.backupName;
             // une seule sauvegarde : des qu'une etape a reellement modifie la sequence
-            if (out && out.modified !== false) backupLeft = false;
+            if (out && out.modified !== false) {
+              backupLeft = false;
+              changed = true;
+            }
             setStatus(st.id, 'done', report[st.id] || 'fait');
             return reread();
           })
@@ -606,6 +623,10 @@
         data.done = true;
       })
       .catch(function (e) {
+        if (e && e.declined) { // rien n'a commence : la recette reste prete a etre lancee
+          status = {};
+          return;
+        }
         var cur = stages.filter(function (st) {
           return status[st.id] && status[st.id].state === 'run';
         })[0];
@@ -615,7 +636,8 @@
         });
         var done = stages.filter(function (st) { return status[st.id].state === 'done'; }).map(function (st) { return st.label; });
         showResult('error', (e && e.message ? e.message : 'Recette arrêtée.') +
-          (done.length ? '\nDéjà fait : ' + done.join(', ') + '. Annule dans Premiere (Ctrl+Z) ou repars de la sauvegarde.' : '\nLa timeline n\'a pas été modifiée.'));
+          (done.length ? '\nDéjà fait : ' + done.join(', ') + '.' : '') +
+          Report.stateHint({ modified: changed || !!(e && e.changed), backupName: backupName0 || (e && e.backupName) }));
         $('log-card').open = true;
         data.done = true;
       })

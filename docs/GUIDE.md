@@ -54,8 +54,13 @@ Si la timeline change après l'analyse, le panneau renvoie à l'étape Sections.
 | Transition J-Cut / L-Cut | Décale la coupe image par rapport à la coupe son (mode Supprimer). |
 
 Valeurs de départ : −29 dB, 0,3 s, 0,2 s, 0,005 s, 0 s. Les réglages et préréglages sont
-enregistrés dans `%APPDATA%\FirstCut\settings.json`, les journaux de découpe
-dans `%APPDATA%\FirstCut\journaux`.
+enregistrés dans `%APPDATA%\FirstCut\settings.json`, les journaux
+dans `%APPDATA%\FirstCut\journaux`. Un journal est écrit au fil du travail : une
+découpe interrompue laisse une trace de ce qui était fait et du temps passé.
+
+Évite de lancer une analyse pendant une transcription ou un export de Premiere :
+un audio exporté trop court ou muet est signalé (Montage express s'arrête sans
+rien couper).
 
 ## Zoom
 
@@ -81,8 +86,10 @@ dans `%APPDATA%\FirstCut\journaux`.
 4. **Appliquer**. Par défaut la séquence est dupliquée avant.
 
 Clips laissés de côté, et signalés : échelle déjà animée, plus courts que le
-minimum réglé, ou sans effet Trajectoire. Les pistes verrouillées ne sont pas
-proposées.
+minimum réglé, ou sans effet Trajectoire. Les calques d'effets sont ignorés : les
+zoomer agrandirait tout ce qu'ils recouvrent. Les pistes verrouillées ne sont pas
+proposées. Chaque zoom posé est relu dans Premiere ; une valeur ignorée est
+comptée en échec.
 
 ## B-roll
 
@@ -140,8 +147,12 @@ Silences, POV et Zoom enchaînés en un clic (accueil > Montage express).
    caméras d'POV, et ne compte que les clips visibles.
 3. **Lancer** : une seule sauvegarde au début, puis coupe des silences, choix
    des caméras et zooms. Entre deux étapes, la séquence est relue et la zone
-   recalculée (la coupe la raccourcit). Si une étape échoue, la recette
-   s'arrête et dit ce qui a déjà été fait.
+   recalculée (la coupe la raccourcit). Si une étape échoue, ou si le contrôle
+   final des silences relève un écart, la recette s'arrête et dit ce qui a déjà
+   été fait. Des pistes verrouillées déclenchent une question avant de commencer.
+
+Silences y est toujours en « Supprimer » ou « Supprimer, garder les espaces »,
+comme affiché, même si l'outil Silences est resté sur « Garder » ou « Rendre muet ».
 
 ## POV
 
@@ -157,7 +168,8 @@ Pour une interview ou un podcast filmé à plusieurs caméras, avec un micro par
    - seuil de parole par micro : automatique (valeur affichée), ou à la main ;
    - écart pour changer de plan (6 dB) : la voix d'une personne reprise par le
      micro de l'autre ne fait pas changer de caméra ;
-   - durée minimale d'un plan (2 s), anticipation des coupes ;
+   - durée minimale d'un plan (2 s), anticipation des coupes (réduite quand elle
+     ferait passer un plan sous cette durée) ;
    - plan large quand plusieurs personnes parlent, et/ou pendant les silences.
    L'aperçu se recalcule à chaque réglage, sans nouvel export.
 4. **Appliquer** : les pistes caméra sont coupées à chaque changement de plan,
@@ -171,9 +183,17 @@ Pour une interview ou un podcast filmé à plusieurs caméras, avec un micro par
 - Toutes les pistes déverrouillées sont coupées aux mêmes instants, calés sur
   les images de la séquence. Les pistes verrouillées sont laissées telles
   quelles (le panneau prévient avant de continuer).
-- Rien n'est supprimé tant que tous les points de coupe ne sont pas posés et
-  vérifiés.
-- Une piste qui a des trous (B-roll, titres) est resynchronisée en déplaçant ses
+- En mode Supprimer, chaque silence part en une seule action : la commande
+  Extraire de Premiere coupe, retire et resserre toutes les pistes à la fois, et
+  garde les liens image / son. FirstCut va du dernier silence au premier, contrôle
+  le premier clip par clip sur toutes les pistes, puis chaque suivant au nombre
+  de clips et à la fin des pistes. Au moindre écart, l'action est annulée et le
+  reste est coupé piste par piste. Les points d'entrée / sortie et le ciblage des
+  pistes sont remis comme avant.
+- Les autres modes, les J-Cut / L-Cut et les versions de Premiere sans Extraire
+  sont coupés piste par piste : rien n'est alors supprimé tant que tous les
+  points de coupe ne sont pas posés et vérifiés.
+- Piste par piste, une piste qui a des trous (B-roll, titres) est resynchronisée en déplaçant ses
   clips, pour qu'elle recule autant que les autres.
 - À la fin, la timeline obtenue est comparée au plan ; tout écart est signalé.
 - Le point de sortie est recalé sur la fin de la zone raccourcie.
@@ -184,12 +204,16 @@ Pour une interview ou un podcast filmé à plusieurs caméras, avec un micro par
   ne se coupent pas au même endroit : ces morceaux ne sont pas re-liés.
 
 Une découpe représente beaucoup d'actions pour Premiere : l'annulation
-(Ctrl+Z) se fait action par action. Pour revenir en arrière d'un coup, repartir
+(Ctrl+Z) se fait action par action (une par silence avec Extraire, une vingtaine
+piste par piste sur cinq pistes). Pour revenir en arrière d'un coup, repartir
 de la copie de sauvegarde.
 
 ## Limites connues
 
-- Silences détecte au niveau sonore, pas par reconnaissance de la parole.
+- Silences détecte au niveau sonore, pas par reconnaissance de la parole : un bruit
+  plus long que la durée min. d'une prise de parole est gardé.
+- Silences applique un seul seuil au mélange des pistes cochées. Si une voix est
+  bien plus faible que l'autre, baisser le niveau de bruit, ou égaliser les pistes avant.
 - La transition « Constant Power » et l'option « les deux » (J et L à la fois)
   ne sont pas proposées.
 - Une séquence dont le timecode de départ n'est pas 00:00:00:00 est prise en
@@ -204,8 +228,9 @@ de la copie de sauvegarde.
 ## Tests
 
 ```powershell
-node --test tests/                      # détection et lecture du WAV
+node --test tests/*.test.js             # détection, plans, Montage express, lecture du WAV
 cscript //nologo tests\jsx\run.wsf      # logique de découpe sur une timeline simulée
+cscript //nologo tests\jsx\run.wsf 1/5  # une part sur cinq, pour les lancer en même temps
 ```
 
 `extension/index.html?demo` ouvert dans un navigateur affiche le panneau avec
@@ -264,6 +289,8 @@ extension/
   js/cep.js             pont vers Premiere
   js/wav.js             lecture du WAV exporté
   js/detect.js          détection des silences
+  js/cutreport.js       bilan affiché après une découpe
+  js/drive.js           boucle d'étapes et journal, communs aux outils
   js/app.js             déroulement (analyse, aperçu, découpe)
   js/zoomplan.js        Zoom : tirage des clips et des zooms (calcul pur)
   js/zoom.js            Zoom : écran de réglages et application

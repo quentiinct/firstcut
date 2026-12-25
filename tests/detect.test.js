@@ -240,3 +240,27 @@ test('cadence 23,976 : les plages restent des images entieres dans la plage', ()
 test.after(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+test('niveau de bruit automatique : une voix tres faible (-70 dB) n\'est pas prise pour un silence', () => {
+  const env = envFrom([[2, 0.00001], [3, Math.pow(10, -70 / 20)], [2, 0.00001]], 0.005);
+  const level = D.suggestNoiseLevel(env);
+  assert.ok(level < -70 && level >= -80, 'niveau propose : ' + level);
+});
+
+test('export audio aligne sur la zone, et tout export trop court signale', () => {
+  const wav = (sec) => ({ hopSec: 0.01, peaks: Float32Array.from({ length: Math.round(sec * 100) }, (_, i) => i), durationSec: sec });
+  const range = { startFrame: 300, endFrame: 600, fps: 30 };
+
+  const whole = D.alignEnvelope(wav(4000), range, 120000, false);
+  assert.strictEqual(whole.peaks[0], 1000);
+  assert.strictEqual(whole.peaks.length, 1000);
+  assert.strictEqual(whole.note, '');
+
+  const zone = D.alignEnvelope(wav(10), range, 120000, true);
+  assert.strictEqual(zone.peaks[0], 0);
+  assert.strictEqual(zone.note, '');
+
+  // trois secondes manquantes sur plus d'une heure : moins de 2 %, mais la fin passerait pour du silence
+  assert.match(D.alignEnvelope(wav(3997), range, 120000, false).note, /inattendue/);
+  assert.match(D.alignEnvelope(wav(6), range, 120000, true).note, /inattendue/);
+});

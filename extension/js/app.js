@@ -21,20 +21,30 @@
   var W = window.ADWav;
   var Demo = window.ADDemo;
   var Secrets = window.ADSecrets;
+  var Report = window.ADCutReport;
   var DEMO = !Host.available && Demo && Demo.active;
 
   var TPS = 254016000000;
   var HOP = 0.005;
   var DB_MIN = -66;
   var RULER_H = 15;
+  // Temps de travail donne a Premiere entre deux retours au panneau. Chaque
+  // retour lui fait redessiner la timeline : trop court, il y passe son temps.
+  var STEP_MS = 1500;
+  // Pendant une longue phase, une ligne d'avancement est ecrite au journal a ce rythme.
+  var JOURNAL_MS = 60000;
 
   var PHASES = {
     scan: 'Lecture de la timeline',
+    extract: 'Découpe des silences',
     razor: 'Pose des points de coupe',
     rescan: 'Contrôle des coupes',
     remove: 'Retrait des silences',
     move: 'Resserrement de la timeline',
     verify: 'Contrôle final',
+    relink: 'Recherche des liens image / son',
+    unlink: 'Préparation des liens image / son',
+    link: 'Liens image / son',
     done: 'Terminé',
     error: 'Arrêt'
   };
@@ -327,22 +337,13 @@
     return v < 10 ? '0' + v : '' + v;
   }
 
-  function fmtDur(sec) {
-    if (!isFinite(sec) || sec < 0) sec = 0;
-    var s = Math.round(sec);
-    var h = Math.floor(s / 3600);
-    var m = Math.floor(s / 60) % 60;
-    return (h ? h + ':' + p2(m) : '' + m) + ':' + p2(s % 60);
-  }
+  var fmtDur = Report.fmtDur;
+  var fmtSec = Report.fmtSec;
 
   function fmtClock(sec) {
     if (!isFinite(sec) || sec < 0) sec = 0;
     var s = Math.round(sec);
     return p2(Math.floor(s / 3600)) + ':' + p2(Math.floor(s / 60) % 60) + ':' + p2(s % 60);
-  }
-
-  function fmtSec(sec) {
-    return (Math.round(sec * 10) / 10).toFixed(1).replace('.', ',') + ' s';
   }
 
   function banner(text, kind) {
@@ -364,8 +365,14 @@
     el.scrollTop = el.scrollHeight;
   }
 
-  function writeLogFile(lines) {
-    if (DEMO || !Host.available) return '';
+  /**
+   * Journal ecrit au fil de l'eau : une passe interrompue (Premiere ferme, plantage)
+   * laisse une trace de ce qui etait fait et du temps passe.
+   * @returns {{ file: string, add: function(string[]): void }}
+   */
+  function openJournal() {
+    var journal = { file: '', add: function () {} };
+    if (DEMO || !Host.available) return journal;
     try {
       var n = N();
       var dir = n.path.join(dataDir(), 'journaux');
@@ -374,12 +381,36 @@
       var name =
         d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + '_' +
         p2(d.getHours()) + '-' + p2(d.getMinutes()) + '-' + p2(d.getSeconds()) + '.log';
-      var file = n.path.join(dir, name);
-      n.fs.writeFileSync(file, lines.join('\r\n') + '\r\n', 'utf8');
-      return file;
+      journal.file = n.path.join(dir, name);
+      journal.add = function (lines) {
+        if (!lines.length) return;
+        try {
+          n.fs.appendFileSync(journal.file, lines.join('\r\n') + '\r\n', 'utf8');
+        } catch (e) {
+          log('journal illisible sur le disque : ' + e.message);
+          journal.add = function () {};
+        }
+      };
     } catch (e) {
-      return '';
+      log('journal impossible : ' + e.message);
     }
+    return journal;
+  }
+
+  var drive = window.ADDrive.create({
+    call: call,
+    cancelled: function () {
+      return state.cancel;
+    },
+    openJournal: openJournal,
+    log: log,
+    stepMs: STEP_MS,
+    journalMs: JOURNAL_MS
+  });
+
+  /** Suite d'un message d'erreur : la timeline a-t-elle change, et comment revenir en arriere ? */
+  function errorHint(e, started) {
+    return Report.stateHint({ modified: started && e.changed !== false, backupName: e.backupName });
   }
 
   function setProgress(fraction, text) {
@@ -1192,39 +1223,6 @@
     return '';
   }
 
-  /**
-   * Fait correspondre le WAV a la zone a analyser.
-   * `zoneExport` : on a demande a Premiere la zone entree-sortie seulement.
-   * Sinon (ou si Premiere a tout exporte quand meme), on recoupe la zone dans
-   * le fichier de la sequence entiere.
-   */
-  function alignEnvelope(wav, range, seqEndFrame, zoneExport) {
-    var fps = range.fps;
-    var want = (range.endFrame - range.startFrame) / fps;
-    var seqDur = seqEndFrame / fps;
-    var dZone = Math.abs(wav.durationSec - want);
-    var dAll = Math.abs(wav.durationSec - seqDur);
-    var offset = 0;
-    var note = '';
-    if (zoneExport && !(dAll < dZone && dAll < Math.max(0.5, seqDur * 0.02))) {
-      if (dZone > Math.max(0.5, want * 0.02)) {
-        note =
-          'Durée exportée inattendue (' + fmtSec(wav.durationSec) + ' au lieu de ' + fmtSec(want) +
-          ') : vérifie l\'aperçu avant de couper.';
-      }
-    } else {
-      offset = range.startFrame / fps;
-      if (dAll > Math.max(0.5, seqDur * 0.02)) {
-        note =
-          'Durée exportée inattendue (' + fmtSec(wav.durationSec) + ' au lieu de ' + fmtSec(seqDur) +
-          ') : vérifie l\'aperçu avant de couper.';
-      }
-    }
-    var i0 = Math.min(wav.peaks.length, Math.round(offset / wav.hopSec));
-    var i1 = Math.min(wav.peaks.length, i0 + Math.ceil(want / wav.hopSec));
-    return { hopSec: wav.hopSec, peaks: wav.peaks.subarray(i0, i1), audioOffset: offset, note: note };
-  }
-
   /** Etape 1 -> etape 2 : fige les sections, exporte l'audio et l'analyse. */
   function validateSections() {
     if (state.busy) return Promise.resolve();
@@ -1286,8 +1284,9 @@
       .then(function (wav) {
         var env = DEMO
           ? { hopSec: wav.hopSec, peaks: wav.peaks, audioOffset: 0, note: '' }
-          : alignEnvelope(wav, range, f.endFrame, zoneExport);
+          : D.alignEnvelope(wav, range, f.endFrame, zoneExport);
         if (!env.peaks.length) throw new Error('L\'export audio est vide : aucune piste audible dans la zone ?');
+        if (D.isMute(env)) throw new Error(D.MUTE_MESSAGE);
         state.analysis = {
           seqId: info.sequence.id,
           seqName: info.sequence.name,
@@ -1436,11 +1435,12 @@
       ctx.fillRect(x0, 0, Math.max(1, x1 - x0), plotH);
     }
 
-    // niveaux, une barre par pixel
+    // niveaux, une barre par pixel ; l'echelle descend avec le seuil pour qu'il reste visible
+    var floor = Math.min(DB_MIN, store.params.noiseLevel - 6);
     var cols = D.columns(a.env, t0, t1, w);
     for (var x = 0; x < w; x++) {
       var db = D.toDb(cols[x]);
-      var y = (db - DB_MIN) / -DB_MIN;
+      var y = (db - floor) / -floor;
       if (y < 0) y = 0;
       if (y > 1) y = 1;
       // a l'arrivee, la forme d'onde se deploie de gauche a droite
@@ -1453,7 +1453,7 @@
     }
 
     // niveau de bruit
-    var yThr = plotH - ((store.params.noiseLevel - DB_MIN) / -DB_MIN) * (plotH - 2);
+    var yThr = plotH - ((store.params.noiseLevel - floor) / -floor) * (plotH - 2);
     ctx.strokeStyle = '#f26a2e';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 3]);
@@ -1696,59 +1696,29 @@
     return lines.join('\n') + '\n';
   }
 
-  function describeResult(fin, plan) {
-    var backup = fin.backupName ? '\nSauvegarde intacte dans le projet : « ' + fin.backupName + ' ».' : '';
-    var locked =
-      fin.lockedSkipped && fin.lockedSkipped.length
-        ? '\nPistes verrouillées non touchées : ' + fin.lockedSkipped.join(', ') + '.'
-        : '';
-
-    if (!fin.ok) {
-      return {
-        kind: 'error',
-        text:
-          (fin.code === 'CANCELLED' ? 'Découpe interrompue.' : 'Découpe arrêtée : ' + (fin.error || 'erreur inconnue')) +
-          (fin.removed || fin.razorDone
-            ? '\nDéjà fait : ' + (fin.razorDone || 0) + ' coupe(s), ' + (fin.removed || 0) + ' clip(s) retiré(s).' +
-              ' Annule dans Premiere (Ctrl+Z) ou repars de la sauvegarde.'
-            : '\nLa timeline n\'a pas été modifiée.') +
-          backup
+  /**
+   * Des pistes verrouillees ne suivraient pas une decoupe qui raccourcit la timeline :
+   * on demande avant. Rend vrai si l'on peut continuer.
+   */
+  function confirmLocked(silenceMode) {
+    if (silenceMode !== 'delete') return Promise.resolve(true);
+    var name = function (letter) {
+      return function (t) {
+        return letter + (t.index + 1);
       };
-    }
-
-    var s = plan.stats;
-    var pl = s.count > 1 ? 's' : '';
-    var head;
-    if (fin.mode === 'delete') {
-      head =
-        s.count + ' silence' + pl + ' supprimé' + pl + ' · ' + fmtSec(fin.removedSeconds) + ' retirées · ' +
-        fmtDur(s.totalSec) + ' → ' + fmtDur(s.keptSec);
-    } else if (fin.mode === 'delete_keep_spaces') {
-      head = s.count + ' silence' + pl + ' retiré' + pl + ', espaces laissés en place.';
-    } else if (fin.mode === 'mute') {
-      head = s.count + ' silence' + pl + ' rendu' + pl + ' muet' + pl + '.';
-    } else {
-      head = fin.razorDone + ' point' + (fin.razorDone > 1 ? 's' : '') + ' de coupe posé' + (fin.razorDone > 1 ? 's' : '') + '.';
-    }
-
-    if (fin.mismatch > 0) {
-      return {
-        kind: 'warn',
-        text:
-          head + '\nAttention : le contrôle final relève ' + fin.mismatch +
-          ' écart(s) entre la timeline et le plan. Vérifie la synchronisation image / son.\n' +
-          (fin.mismatchNotes || []).slice(0, 4).join('\n') + backup + locked
-      };
-    }
-    var links = '';
-    if (fin.relinked) links = '\nLiens image / son rétablis sur ' + fin.relinked + ' morceau' + (fin.relinked > 1 ? 'x' : '') + '.';
-    if (fin.relinkFailed) {
-      return {
-        kind: 'warn',
-        text: head + '\nAttention : ' + fin.relinkFailed + ' morceau(x) n\'ont pas pu être reliés à leur son (voir le journal).' + backup + locked
-      };
-    }
-    return { kind: 'ok', text: 'Terminé. ' + head + links + backup + locked };
+    };
+    var isLocked = function (t) {
+      return t.locked && t.clips > 0;
+    };
+    var locked = state.info.video.filter(isLocked).map(name('V')).concat(state.info.audio.filter(isLocked).map(name('A')));
+    if (!locked.length) return Promise.resolve(true);
+    return ask({
+      title: 'Pistes verrouillées',
+      text:
+        'Les pistes ' + locked.join(', ') + ' sont verrouillées : elles ne seront pas coupées et ' +
+        'se retrouveront décalées par rapport au reste.\n\nDéverrouille-les dans Premiere pour tout garder synchrone.',
+      ok: 'Couper quand même'
+    });
   }
 
   function cut() {
@@ -1771,23 +1741,7 @@
         // refresh a pu invalider l'analyse si la timeline a bouge entre-temps
         if (state.analysis !== a) throw new Error('');
 
-        var locked = [];
-        state.info.video.forEach(function (t) {
-          if (t.locked && t.clips > 0) locked.push('V' + (t.index + 1));
-        });
-        state.info.audio.forEach(function (t) {
-          if (t.locked && t.clips > 0) locked.push('A' + (t.index + 1));
-        });
-        if (locked.length && plan.params.silences === 'delete') {
-          return ask({
-            title: 'Pistes verrouillées',
-            text:
-              'Les pistes ' + locked.join(', ') + ' sont verrouillées : elles ne seront pas coupées et ' +
-              'se retrouveront décalées par rapport au reste.\n\nDéverrouille-les dans Premiere pour tout garder synchrone.',
-            ok: 'Couper quand même'
-          });
-        }
-        return true;
+        return confirmLocked(plan.params.silences);
       })
       .then(function (go) {
         if (!go) throw new Error('');
@@ -1809,29 +1763,15 @@
         }
         started = true;
         $('btn-cancel').classList.remove('hidden');
-        var loop = function () {
-          if (state.cancel) return call('ADR_cancel');
-          return call('ADR_step', ['250']).then(function (st) {
-            if (!st.ok) return call('ADR_cancel');
-            setProgress(
-              st.total ? st.done / st.total : null,
-              (PHASES[st.phase] || st.phase) + (st.total > 1 ? ' · ' + st.done + ' / ' + st.total : '')
-            );
-            if (st.finished) return call('ADR_finish');
-            // on rend la main a Premiere entre deux etapes
-            return new Promise(function (resolve) {
-              setTimeout(resolve, 10);
-            }).then(loop);
-          });
-        };
-        return loop();
+        return drive('ADR', function (st) {
+          setProgress(
+            st.total ? st.done / st.total : null,
+            (PHASES[st.phase] || st.phase) + (st.total > 1 ? ' · ' + st.done + ' / ' + st.total : '')
+          );
+        }, begin.backupName);
       })
       .then(function (fin) {
-        var res = describeResult(fin, plan);
-        var lines = (fin.log || []).slice();
-        if (fin.error) lines.push('erreur : ' + fin.error);
-        var file = writeLogFile(lines);
-        log(lines.concat(file ? ['journal : ' + file] : []));
+        var res = Report.describe(fin, plan.stats);
         showResult(res.kind, res.text);
         if (res.kind !== 'ok') $('log-card').open = true;
       })
@@ -1839,9 +1779,8 @@
         if (e && e.message) {
           showResult(
             'error',
-            e.message +
-              (started ? '' : '\nLa timeline n\'a pas été modifiée.') +
-              (e.backupName ? '\nUne copie de sauvegarde a été créée : « ' + e.backupName + ' ».' : '')
+            e.message + errorHint(e, started) +
+              (!started && e.backupName ? '\nUne copie de sauvegarde a été créée : « ' + e.backupName + ' ».' : '')
           );
           log('Découpe impossible : ' + e.message);
         }
@@ -2034,7 +1973,9 @@
       hideProgress: hideProgress,
       banner: banner,
       log: log,
-      writeLogFile: writeLogFile,
+      drive: drive,
+      errorHint: errorHint,
+      confirmLocked: confirmLocked,
       saveSettings: saveSettings,
       prepCanvas: prepCanvas,
       tween: tween,

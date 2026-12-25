@@ -290,6 +290,8 @@
       return (t / total) * g.w;
     };
     var cols = Math.floor(g.w);
+    // l'echelle descend avec le seuil le plus bas, pour qu'un micro faible reste visible
+    var floor = Math.min(-66, Math.min.apply(null, result.thresholds) - 6);
     for (var k = 0; k < n; k++) {
       var y0 = k * rowH;
       c.fillStyle = '#12151b';
@@ -301,7 +303,7 @@
         var i1 = Math.max(i0 + 1, Math.floor(((x + 1) / cols) * lv.length));
         var m = -120;
         for (var i = i0; i < i1; i++) if (lv[i] > m) m = lv[i];
-        var hgt = Math.max(1, Math.min(1, (m + 66) / 66) * (rowH - 4) * Math.max(0, Math.min(1, grow * 1.6 - (x / cols) * 0.6)));
+        var hgt = Math.max(1, Math.min(1, (m - floor) / -floor) * (rowH - 4) * Math.max(0, Math.min(1, grow * 1.6 - (x / cols) * 0.6)));
         c.fillStyle = m >= thr ? color(k) : '#343c4f';
         c.fillRect(x, y0 + rowH - 2 - hgt, 1, hgt);
       }
@@ -343,6 +345,7 @@
     }
     var info;
     var envs = [];
+    var notes = [];
     ctx.setBusy(true);
     ctx.banner('');
     showResult();
@@ -366,7 +369,6 @@
           envs: []
         };
         var dur = (range.endFrame - range.startFrame) / f.fps;
-        var offset = zoneExport ? 0 : range.startFrame / f.fps;
         var chain = Promise.resolve();
         tracks.forEach(function (a, k) {
           chain = chain.then(function () {
@@ -388,9 +390,9 @@
                 });
               })
               .then(function (env) {
-                var i0 = Math.round(offset / env.hopSec);
-                var cnt = Math.ceil(dur / env.hopSec);
-                envs.push({ hopSec: env.hopSec, peaks: env.peaks.subarray(Math.min(env.peaks.length, i0), Math.min(env.peaks.length, i0 + cnt)) });
+                var part = global.ADDetect.alignEnvelope(env, { startFrame: range.startFrame, endFrame: range.endFrame, fps: f.fps }, f.endFrame, zoneExport);
+                if (part.note) notes.push('A' + (a + 1) + ' : ' + part.note);
+                envs.push({ hopSec: part.hopSec, peaks: part.peaks });
                 try {
                   ctx.N().fs.unlinkSync(wav);
                 } catch (e) {}
@@ -410,6 +412,7 @@
         ctx.hideProgress();
         ctx.state.busy = false;
         ctx.show('tool', 2);
+        if (notes.length) ctx.banner(notes.join('\n'));
         renderSpeakers();
         recompute();
         animateIn();
@@ -487,18 +490,9 @@
         started = true;
         $('btn-cancel').classList.remove('hidden');
         var PH = { scan: 'Lecture des pistes', razor: 'Coupes aux changements de plan', toggle: 'Activation des caméras', verify: 'Contrôle final' };
-        var loop = function () {
-          if (ctx.state.cancel) return ctx.call('ADP_cancel');
-          return ctx.call('ADP_step', ['250']).then(function (st) {
-            if (!st.ok) return ctx.call('ADP_cancel');
-            ctx.setProgress(st.total ? st.done / st.total : null, (PH[st.phase] || st.phase) + (st.total > 1 ? ' · ' + st.done + ' / ' + st.total : ''));
-            if (st.finished) return ctx.call('ADP_finish');
-            return new Promise(function (r) {
-              setTimeout(r, 10);
-            }).then(loop);
-          });
-        };
-        return loop();
+        return ctx.drive('ADP', function (st) {
+          ctx.setProgress(st.total ? st.done / st.total : null, (PH[st.phase] || st.phase) + (st.total > 1 ? ' · ' + st.done + ' / ' + st.total : ''));
+        }, begin.backupName);
       })
       .then(function (fin) {
         var backup = fin.backupName ? '\nSauvegarde intacte dans le projet : « ' + fin.backupName + ' ».' : '';
@@ -506,7 +500,8 @@
         var text;
         if (fin.code === 'CANCELLED' || (fin.code && fin.code !== 'INCOMPLETE' && !fin.enabled && !fin.disabled)) {
           kind = 'error';
-          text = (fin.error || 'Interrompu.') + (fin.razorDone ? '\nDes coupes ont été posées : annule dans Premiere (Ctrl+Z) ou repars de la sauvegarde.' : '\nLa timeline n\'a pas été modifiée.');
+          text = (fin.error || 'Interrompu.') + global.ADCutReport.stateHint(fin);
+          backup = '';
         } else if (!fin.ok) {
           kind = 'warn';
           text = 'Appliqué avec des écarts : ' + fin.unsplit + ' coupe(s) manquante(s), ' + fin.mismatch + ' clip(s) mal réglé(s), ' +
@@ -517,14 +512,12 @@
             fin.disabled + ' clip' + (fin.disabled > 1 ? 's' : '') + ' désactivé' + (fin.disabled > 1 ? 's' : '') +
             (fin.enabled ? ', ' + fin.enabled + ' réactivé' + (fin.enabled > 1 ? 's' : '') : '') + '.';
         }
-        showResult(kind, text + backup);
-        var file = ctx.writeLogFile(fin.log || []);
-        ctx.log((fin.log || []).concat(file ? ['journal : ' + file] : []));
+        showResult(kind, text + global.ADCutReport.straysLine(fin) + backup);
         if (kind !== 'ok') $('log-card').open = true;
       })
       .catch(function (e) {
         if (e && e.message) {
-          showResult('error', e.message + (started ? '' : '\nLa timeline n\'a pas été modifiée.'));
+          showResult('error', e.message + ctx.errorHint(e, started));
           ctx.log('POV impossible : ' + e.message);
         }
       })

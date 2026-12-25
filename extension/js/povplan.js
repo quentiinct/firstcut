@@ -132,7 +132,7 @@
       }
     }
     var lvl = LO + (((first + last) / 2 + 1) / BINS) * (HI - LO);
-    return Math.round(Math.max(-60, Math.min(-12, lvl)));
+    return Math.round(Math.max(LO, Math.min(-12, lvl)));
   }
 
   /** Etiquette brute de chaque pas : indice du micro qui parle, BOTH ou SILENT. */
@@ -235,6 +235,22 @@
   }
 
   /**
+   * Avance des coupes : on change de plan un peu avant (ou apres) la parole.
+   * Une coupe s'arrete plus tot plutot que de laisser un plan sous la duree minimale.
+   */
+  function applyLead(list, lead, minShot) {
+    var out = list.map(function (s) {
+      return { a: s.a, b: s.b, cam: s.cam };
+    });
+    for (var i = 1; i < out.length; i++) {
+      var t = Math.max(out[i - 1].a + minShot, Math.min(out[i].b - minShot, out[i].a - lead));
+      out[i - 1].b = t;
+      out[i].a = t;
+    }
+    return out;
+  }
+
+  /**
    * Plan de montage pour une zone.
    * @param envs  [{ hopSec, peaks }] une par micro, alignees sur le debut de la zone
    * @returns { shots: [{ a, b, cam }], thresholds, levels, raw }
@@ -255,14 +271,7 @@
     var raw = labels(levels, thresholds, p.dominance);
     var cams = resolve(raw, p);
     var shots = enforceMinShot(runs(cams, hop), p.minShot);
-    // avance des coupes : on change de plan un peu avant (ou apres) la parole
-    if (p.lead) {
-      for (var i = 1; i < shots.length; i++) {
-        var t = Math.max(shots[i - 1].a + 0.1, Math.min(shots[i].b - 0.1, shots[i].a - p.lead));
-        shots[i - 1].b = t;
-        shots[i].a = t;
-      }
-    }
+    if (p.lead) shots = applyLead(shots, p.lead, p.minShot);
     return { shots: shots, thresholds: thresholds, levels: levels, raw: raw, hopSec: hop, params: p };
   }
 

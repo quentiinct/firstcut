@@ -90,3 +90,25 @@ test('passage en images : coupes entieres, bornes de la zone respectees', () => 
   const st = P.stats([{ a: 0, b: 4, cam: 0 }, { a: 4, b: 10, cam: 1 }], 2);
   assert.deepStrictEqual([st.switches, st.per[0], st.per[1]], [1, 4, 6]);
 });
+
+test('anticipation des coupes : aucun plan ne passe sous la duree minimale', () => {
+  const alternate = (first, second) => [
+    env([[2, first], [2, second], [2, first], [2, second]]),
+    env([[2, second], [2, first], [2, second], [2, first]])
+  ];
+  for (const lead of [-2, -1.9, -0.5, 0.5, 1.9, 2]) {
+    const r = P.analyze(alternate(LOUD, BLEED), { thresholds: [-40, -40], minShot: 1.5, smooth: 0.05, lead });
+    const base = P.analyze(alternate(LOUD, BLEED), { thresholds: [-40, -40], minShot: 1.5, smooth: 0.05 });
+    assert.strictEqual(r.shots.length, base.shots.length, 'lead ' + lead);
+    r.shots.forEach((s, i) => {
+      assert.ok(s.b - s.a >= 1.5 - 1e-6, 'lead ' + lead + ', plan ' + i + ' : ' + (s.b - s.a));
+      if (i) assert.strictEqual(s.a, r.shots[i - 1].b);
+    });
+  }
+});
+
+test('seuil automatique : une voix tres faible (-70 dB) reste au-dessus du seuil', () => {
+  const quiet = Math.pow(10, -70 / 20);
+  const t = P.autoThreshold(P.smoothDb(env([[5, quiet], [5, 0.00001]]).peaks, HOP, 0.4));
+  assert.ok(t < -70 && t >= -80, 'seuil ' + t);
+});

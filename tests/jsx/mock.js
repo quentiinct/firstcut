@@ -19,9 +19,18 @@ MOCK.resetConfig = function () {
         moveAccepts: 'ticks',   // forme d'argument acceptee par move : ticks | seconds | number
         formattedThrows: false, // Time.getFormatted indisponible
         razorDead: false,       // le rasoir ne fait rien
-        cloneSwitches: false    // clone() bascule sur la copie
+        cloneSwitches: false,   // clone() bascule sur la copie
+        extract: 'none',        // commande Extraire : none (absente) | ok | dead (sans effet) | late (panne a la 3e) | partial (oublie une piste)
+        extractLinks: 'pairs',  // liens apres Extraire : pairs | break
+        marksFloored: false,    // points d'entree / sortie arrondis a l'echantillon 48 kHz (Premiere 26.5)
+        marksClamp: false,      // un point pose au-dela de l'autre efface l'autre
+        marksNoUnset: false,    // impossible de retirer un point pose
+        valuesClamp: 0,         // valeur maximale acceptee par setValue (0 : aucune)
+        qeMarksDead: false,     // points poses par timecode sans effet
+        undoDead: false         // l'annulation ne fait rien
     };
     MOCK.errors = [];
+    MOCK.undoStack = [];
     MOCK.calls = { razor: 0, remove: 0, move: 0, clone: 0 };
 };
 MOCK.resetConfig();
@@ -86,6 +95,7 @@ function MockTrack(seq, kind, index, frames) {
     this._index = index;
     this._locked = false;
     this._muted = false;
+    this._targeted = index === 0; // Premiere ne cible que V1 et A1 par defaut
     this.name = (kind === 'V' ? 'Video ' : 'Audio ') + (index + 1);
     this._items = [];
     for (var i = 0; i < frames.length; i++) {
@@ -98,23 +108,36 @@ MockTrack.prototype.isLocked = function () { return this._locked; };
 MockTrack.prototype.setLocked = function (v) { this._locked = !!v; };
 MockTrack.prototype.isMuted = function () { return this._muted; };
 MockTrack.prototype.setMute = function (v) { this._muted = !!v; };
+MockTrack.prototype.isTargeted = function () { return this._targeted; };
+MockTrack.prototype.setTargeted = function (v) { this._targeted = !!v; };
 
 MockTrack.prototype._rebuild = function () {
     var self = this;
     if (this.clips && this.clips.numItems) this._syncDisabled();
     var i;
-    this._items.sort(function (a, b) { return a.s - b.s; });
+    var ordered = true;
+    for (i = 1; i < this._items.length && ordered; i++) ordered = this._items[i].s >= this._items[i - 1].s;
+    if (!ordered) this._items.sort(function (a, b) { return a.s - b.s; });
     for (i = 0; i < this._items.length; i++) {
         if (i > 0 && this._items[i].s < this._items[i - 1].e) {
             MOCK.errors.push(this._kind + (this._index + 1) + ' : chevauchement de clips');
         }
         if (this._items[i].s < 0) MOCK.errors.push(this._kind + (this._index + 1) + ' : clip avant zero');
     }
-    for (var k in this.clips) {
-        if (k !== 'numItems') delete this.clips[k];
-    }
+    for (i = this._items.length; i < this.clips.numItems; i++) delete this.clips[i];
     this.clips.numItems = this._items.length;
     for (i = 0; i < this._items.length; i++) {
+        // un clip inchange garde son objet : tout refabriquer a chaque action
+        // rendait les longs scenarios tres lents
+        var it = this._items[i];
+        var kept = it._wrap;
+        if (kept && kept._item === it && kept._track === this && kept._s === it.s && kept._e === it.e &&
+            kept._inP === it.inP && kept._node === it.node && kept._speed === it.speed && kept._noMotion === it.noMotion &&
+            (this._kind !== 'V' || it.noMotion || it.scale)) {
+            this.clips[i] = kept;
+            kept.disabled = it._dis === true;
+            continue;
+        }
         this.clips[i] = (function (item, kind) {
             var inP = item.inP || 0;
             return {
@@ -129,6 +152,7 @@ MockTrack.prototype._rebuild = function () {
                 outPoint: { seconds: inP + (item.e - item.s) / MOCK.TPS * (item.speed || 1) },
                 components: kind === 'V' && !item.noMotion ? MOCK.motionComponents(item) : { numItems: 0 },
                 isSelected: function () { return item.sel === true; },
+                isAdjustmentLayer: function () { return item.adjust === true; },
                 remove: function (ripple, align) { self._remove(item, ripple); },
                 move: function (t) { self._move(item, t); }
             };
@@ -137,6 +161,14 @@ MockTrack.prototype._rebuild = function () {
         if (this._items[i]._dis === undefined) this._items[i]._dis = false;
         this.clips[i].disabled = this._items[i]._dis;
         this.clips[i]._item = this._items[i];
+        this.clips[i]._track = this;
+        this.clips[i]._s = it.s;
+        this.clips[i]._e = it.e;
+        this.clips[i]._inP = it.inP;
+        this.clips[i]._node = it.node;
+        this.clips[i]._speed = it.speed;
+        this.clips[i]._noMotion = it.noMotion;
+        it._wrap = this.clips[i];
     }
 };
 
@@ -205,7 +237,15 @@ MOCK.motionComponents = function (item) {
                 if (!b) this._keys = [];
             },
             getValue: function () { return this._value; },
-            setValue: function (v) { this._value = v; },
+            setValue: function (v) {
+                var max = MOCK.config.valuesClamp;
+                if (!MOCK.config.valuesIgnored) this._value = max && v > max ? max : v;
+            },
+            getValueAtKey: function (t) {
+                var s = MOCK.secs(t);
+                for (var i = 0; i < this._keys.length; i++) if (Math.abs(this._keys[i].t - s) < 1e-9) return this._keys[i].v;
+                throw new Error('aucune image cle a ' + s);
+            },
             addKey: function (t) {
                 if (!this._varying) throw new Error('parametre non anime');
                 var s = MOCK.secs(t);
@@ -217,7 +257,7 @@ MOCK.motionComponents = function (item) {
                 var s = MOCK.secs(t);
                 for (var i = 0; i < this._keys.length; i++) {
                     if (Math.abs(this._keys[i].t - s) < 1e-9) {
-                        this._keys[i].v = v;
+                        if (!MOCK.config.valuesIgnored) this._keys[i].v = v;
                         return;
                     }
                 }
@@ -318,6 +358,64 @@ MockTrack.prototype._razor = function (tick) {
     }
 };
 
+/** Extraire sur une piste : retire [a, b] et resserre. */
+MockTrack.prototype._extract = function (a, b) {
+    this._syncDisabled();
+    var out = [];
+    for (var i = 0; i < this._items.length; i++) {
+        var it = this._items[i];
+        var parts = [[it.s, Math.min(it.e, a), 0], [Math.max(it.s, b), it.e, b - a]];
+        for (var p = 0; p < 2; p++) {
+            if (parts[p][1] <= parts[p][0]) continue;
+            var piece = {};
+            for (var k in it) if (it.hasOwnProperty(k)) piece[k] = it[k];
+            piece.s = parts[p][0] - parts[p][2];
+            piece.e = parts[p][1] - parts[p][2];
+            piece.inP = (it.inP || 0) + (parts[p][0] - it.s) / MOCK.TPS;
+            if (it._lk && p === 1 && it.s < a) piece._lk = MOCK.config.extractLinks === 'break' ? null : it._lk + '@' + a;
+            out.push(piece);
+        }
+    }
+    this._items = out;
+    this._rebuild();
+};
+
+/** Commande Extraire : une action pour toutes les pistes ciblees et deverrouillees. */
+MockSequence.prototype._doExtract = function () {
+    MOCK.calls.extract = (MOCK.calls.extract || 0) + 1;
+    var mode = MOCK.config.extract;
+    if (mode === 'dead' || (mode === 'late' && MOCK.calls.extract === 3)) return;
+    var tb = this._tb;
+    // un point pose juste avant une image designe l'image precedente
+    var a = Math.floor((this._in * MOCK.TPS + 2000) / tb) * tb;
+    var b = Math.floor((this._out * MOCK.TPS + 2000) / tb) * tb;
+    if (!(b > a) || a < 0) return;
+    var groups = [this.videoTracks, this.audioTracks];
+    var saved = [];
+    var g, i, tr;
+    for (g = 0; g < 2; g++) {
+        for (i = 0; i < groups[g].numTracks; i++) saved.push([groups[g][i], groups[g][i]._items.slice(0)]);
+    }
+    MOCK.undoStack.push(function () {
+        for (var n = 0; n < saved.length; n++) {
+            saved[n][0]._items = saved[n][1];
+            saved[n][0]._rebuild();
+        }
+    });
+    for (g = 0; g < 2; g++) {
+        for (i = 0; i < groups[g].numTracks; i++) {
+            tr = groups[g][i];
+            if (tr._locked || !tr._targeted) continue;
+            if (mode === 'partial' && g === 1 && i === groups[g].numTracks - 1) continue;
+            tr._extract(a, b);
+        }
+    }
+};
+
+MOCK.mark = function (sec) {
+    return MOCK.config.marksFloored && sec > 0 ? Math.floor(sec * 48000 - 1e-4) / 48000 : sec;
+};
+
 /** Clips et etat : "0-60 60-90:off ..." */
 MockTrack.prototype.states = function () {
     this._syncDisabled();
@@ -363,7 +461,16 @@ MockSequence.prototype.getSettings = function () {
 };
 MockSequence.prototype.getInPoint = function () { return String(this._in); };
 MockSequence.prototype.getOutPoint = function () { return String(this._out); };
-MockSequence.prototype.setOutPoint = function (sec) { this._out = sec; };
+MockSequence.prototype.setOutPoint = function (sec) {
+    if (sec < 0 && MOCK.config.marksNoUnset) return;
+    this._out = MOCK.mark(sec);
+    if (MOCK.config.marksClamp && sec >= 0 && this._in > this._out) this._in = -400000;
+};
+MockSequence.prototype.setInPoint = function (sec) {
+    if (sec < 0 && MOCK.config.marksNoUnset) return;
+    this._in = MOCK.mark(sec);
+    if (MOCK.config.marksClamp && sec >= 0 && this._out >= 0 && this._out < this._in) this._out = -400000;
+};
 MockSequence.prototype.setPlayerPosition = function (ticks) { this._cti = ticks; };
 MockSequence.prototype.exportAsMediaDirect = function () { return 'No Error'; };
 /** Clips lies a un clip simule (lui compris), sur toutes les pistes de la sequence active. */
@@ -427,6 +534,7 @@ MockSequence.prototype.linkSelection = function () {
     return true;
 };
 MockSequence.prototype.unlinkSelection = function () {
+    MOCK.calls.unlink = (MOCK.calls.unlink || 0) + 1;
     MOCK.forSelected(this, function (it) { it._lk = null; });
     return true;
 };
@@ -462,6 +570,10 @@ MockSequence.prototype.clone = function () {
     var seqs = app.project.sequences;
     seqs[seqs.numSequences] = copy;
     seqs.numSequences++;
+    MOCK.undoStack.push(function () {
+        seqs.numSequences--;
+        MOCK.errors.push('annulation de la sauvegarde');
+    });
     if (MOCK.config.cloneSwitches) {
         app.project.activeSequence = copy;
         MOCK.seq = copy;
@@ -622,13 +734,27 @@ MOCK.install = function (fps, layout) {
                         }
                     };
                 }
-                return {
+                function mark(key) {
+                    return function (tc) {
+                        var frame = MOCK.parseTc(tc, s._nominal);
+                        if (!MOCK.config.qeMarksDead && frame >= 0) s[key] = (frame * s._tb - s._zero) / MOCK.TPS;
+                    };
+                }
+                var out = {
                     name: s.name,
                     numVideoTracks: s.videoTracks.numTracks,
                     numAudioTracks: s.audioTracks.numTracks,
                     getVideoTrackAt: function (i) { return wrap(s.videoTracks[i]); },
-                    getAudioTrackAt: function (i) { return wrap(s.audioTracks[i]); }
+                    getAudioTrackAt: function (i) { return wrap(s.audioTracks[i]); },
+                    setInPoint: mark('_in'),
+                    setOutPoint: mark('_out')
                 };
+                if (MOCK.config.extract !== 'none') out.extract = function () { s._doExtract(); };
+                return out;
+            },
+            undo: function () {
+                MOCK.calls.undo = (MOCK.calls.undo || 0) + 1;
+                if (!MOCK.config.undoDead && MOCK.undoStack.length) MOCK.undoStack.pop()();
             }
         }
     };

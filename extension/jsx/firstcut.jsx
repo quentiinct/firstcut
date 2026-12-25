@@ -16,7 +16,7 @@
  * quelle que soit la cadence.
  */
 
-var ADR_VERSION = '1.0.0';
+var ADR_VERSION = '1.0.2';
 var ADR_TPS = 254016000000;
 var ADR_state = null;
 
@@ -146,10 +146,12 @@ function adr_manualTc(frame, fps, drop) {
 
 /**
  * Timecode a donner au rasoir pour un instant donne.
- * methode : 'F1' Time.getFormatted, 'M1' calcul maison ; le chiffre dit si
- * l'on ajoute le timecode de depart de la sequence (1) ou non (0).
+ * methode : 'F1' Time.getFormatted, 'M1' calcul maison, 'C0' timecode lu sur
+ * la tete de lecture ; le chiffre dit si l'on ajoute le timecode de depart de
+ * la sequence (1) ou non (0).
  */
 function adr_tc(S, tick, method) {
+    if (method.charAt(0) === 'C') return adr_playheadTc(S, tick);
     var t = tick + (method.charAt(1) === '1' ? S.zero : 0);
     if (method.charAt(0) === 'F') {
         try {
@@ -162,6 +164,52 @@ function adr_tc(S, tick, method) {
         }
     }
     return adr_manualTc(Math.round(t / S.tb), S.fps, S.fmt === 102 || S.fmt === 106);
+}
+
+/** Timecode que l'outil de decoupe donne lui-meme a un instant : place la tete de lecture, lit, la remet. */
+function adr_playheadTc(S, tick) {
+    var tc = null;
+    var back = null;
+    try {
+        back = String(S.seq.getPlayerPosition().ticks);
+    } catch (e) {}
+    try {
+        S.seq.setPlayerPosition(String(tick));
+        tc = S.qeSeq.CTI.timecode;
+    } catch (e2) {}
+    if (back !== null) {
+        try {
+            S.seq.setPlayerPosition(back);
+        } catch (e3) {}
+    }
+    return tc ? String(tc) : null;
+}
+
+/** Formats d'affichage de Premiere en timecode, par nombre d'images par seconde. */
+var ADR_TC_FORMATS = { 24: 100, 25: 101, 30: 104, 48: 113, 50: 105, 60: 108 };
+
+/**
+ * Le format d'affichage est-il documente ? Une sequence creee depuis un media
+ * de cadence non normalisee (60,00024 i/s par exemple) rend 998 : rien ne
+ * garantit alors que Time.getFormatted et le rasoir comptent pareil.
+ */
+function adr_knownFormat(fmt) {
+    return fmt >= 100 && fmt <= 113;
+}
+
+/** Methodes de timecode a essayer, de la plus sure a la moins sure. */
+function adr_tcMethods(S) {
+    var kinds = adr_knownFormat(S.fmt) ? ['F', 'M'] : ['M', 'F'];
+    var out = [];
+    for (var z = 1; z >= 0; z--) {
+        if (z === 0 && S.zero === 0) break;
+        for (var i = 0; i < kinds.length; i++) {
+            if (kinds[i] === 'F' && !S.frameRate) continue;
+            out.push(kinds[i] + z);
+        }
+    }
+    out.push('C0');
+    return out;
 }
 
 // --------------------------------------------------------------------- lecture
@@ -596,9 +644,19 @@ function adr_isOrdered(snap, tol) {
     return true;
 }
 
+/** Un clip commence-t-il a cet instant ? Dichotomie, puis parcours complet si elle ne trouve rien. */
 function adr_hasEditAt(track, tick, tol) {
     var clips = track.clips;
     var n = clips.numItems;
+    var lo = 0;
+    var hi = n;
+    while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        var s = adr_num(clips[mid].start.ticks);
+        if (adr_abs(s - tick) <= tol) return true;
+        if (s < tick) lo = mid + 1;
+        else hi = mid;
+    }
     for (var i = 0; i < n; i++) {
         if (adr_abs(adr_num(clips[i].start.ticks) - tick) <= tol) return true;
     }
@@ -625,7 +683,7 @@ function adr_backup(seq, name) {
             break;
         }
     }
-    if (!created) return { ok: false, name: '' };
+    if (!created) return { ok: false, name: '', id: '' };
 
     try {
         if (name) created.name = name;
@@ -649,7 +707,15 @@ function adr_backup(seq, name) {
     try {
         name2 = String(created.name);
     } catch (eN2) {}
-    return { ok: true, name: name2 };
+    return { ok: true, name: name2, id: String(created.sequenceID) };
+}
+
+function adr_sequenceExists(id) {
+    var seqs = app.project.sequences;
+    for (var i = 0; i < seqs.numSequences; i++) {
+        if (String(seqs[i].sequenceID) === id) return true;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------- demarrage
@@ -692,6 +758,7 @@ function ADR_begin(planPath) {
         }
 
         var backupName = '';
+        var backupId = '';
         if (plan.backup) {
             var bk = adr_backup(seq, plan.backupName);
             if (!bk.ok) {
@@ -699,6 +766,7 @@ function ADR_begin(planPath) {
                     'La duplication de sauvegarde a echoue : rien n a ete coupe.');
             }
             backupName = bk.name;
+            backupId = bk.id;
             seq = app.project.activeSequence;
             if (!seq || String(seq.sequenceID) !== plan.seqId) {
                 return adr_fail('SEQ_CHANGED',
@@ -762,16 +830,22 @@ function ADR_begin(planPath) {
             error: null,
             errorCode: null,
             backupName: backupName,
+            backupId: backupId,
+            strays: [],
             log: [],
+            logSent: 0,
+            // duree totale a retirer, quelle que soit la methode de coupe
+            planTicks: silA.length ? silA[silA.length - 1].cum : 0,
+            sameRanges: adr_sameRanges(silV, silA),
+            nativeTried: false,
+            extracted: 0,
+            // vrai des qu'une action a pu changer la timeline ; ne redevient faux
+            // que si l'on a verifie qu'elle est exactement comme avant
+            dirty: false,
             t0: adr_now()
         };
 
-        if (frameRate) S.tcMethods.push('F1');
-        S.tcMethods.push('M1');
-        if (zero !== 0) {
-            if (frameRate) S.tcMethods.push('F0');
-            S.tcMethods.push('M0');
-        }
+        S.tcMethods = adr_tcMethods(S);
 
         var labels = [];
         var i, t;
@@ -818,7 +892,16 @@ function ADR_begin(planPath) {
         S.relinkTodo = [];
         S.relinkSeen = {};
         S.ourSelection = [];
+        S.times = {};
+        S.quiet = true;
+        S.checkMs = 0;
+        S.unchecked = 0;
+        S.assumed = 0;
+        S.linkBad = 0;
+        S.linkBare = true;
+        var tLinks = adr_now();
         adr_recordLinks(S);
+        S.times.lecture = adr_now() - tLinks;
         S.log.push('liens image / son : ' + (S.linkApi ? S.linkPairs + ' couple(s) a conserver' : 'API de liaison indisponible'));
 
         ADR_state = S;
@@ -899,41 +982,522 @@ function adr_unitScan(S) {
 
     S.ti++;
     if (S.ti >= S.tracks.length) {
-        S.phase = 'razor';
+        S.phase = adr_startNative(S) ? 'extract' : 'razor';
         S.ti = 0;
         S.oi = 0;
     }
 }
 
-/** Pose un point de montage sur une piste. Rend vrai si la piste a un clip de plus. */
-function adr_razor(S, T, tick) {
-    var before = T.dom.clips.numItems;
-    var methods = S.razorMethod ? [S.razorMethod] : S.tcMethods;
+// ----------------------------------------------------- coupe native (Extraire)
+//
+// En mode Supprimer, quand image et son perdent les memes plages, chaque silence
+// part en une seule action : la commande Extraire de Premiere coupe, retire et
+// resserre toutes les pistes ciblees a la fois, et garde les liens image / son.
+// Piste par piste, le meme silence demande une vingtaine d'actions, de plus en
+// plus lentes a mesure que la timeline se remplit de clips.
+//
+// Extraire n'est pas une commande documentee par Adobe : le premier silence est
+// controle clip par clip sur toutes les pistes, les suivants au nombre de clips
+// et a la fin de chaque piste. Au moindre ecart, l'action est annulee, l'etat
+// precedent est verifie, et le reste est coupe piste par piste. On va du dernier
+// silence au premier : ce qui precede n'a donc jamais bouge.
+
+/** Precision exigee sur un point d'entree ou de sortie, en ticks. Premiere peut
+ * l'arrondir a l'echantillon audio, juste avant l'image demandee : Extraire
+ * prendrait alors une image de trop. */
+var ADR_MARK_TOL = 1000;
+
+/** Valeur que Premiere donne a un point d'entree ou de sortie non pose. */
+var ADR_MARK_UNSET = -400000;
+
+function adr_sameRanges(p, q) {
+    if (p.length !== q.length) return false;
+    for (var i = 0; i < p.length; i++) {
+        if (p[i].a !== q[i].a || p[i].b !== q[i].b) return false;
+    }
+    return true;
+}
+
+/** Plages a extraire : deux plages qui se touchent n'en font qu'une. */
+function adr_mergeTouching(sil) {
+    var out = [];
+    for (var i = 0; i < sil.length; i++) {
+        var last = out.length ? out[out.length - 1] : null;
+        if (last && last.b === sil[i].a) last.b = sil[i].b;
+        else out.push({ a: sil[i].a, b: sil[i].b });
+    }
+    return out;
+}
+
+/** Morceaux attendus sur une piste une fois extraites les plages de rang >= from. */
+function adr_piecesFrom(S, T, from) {
+    var out = { s: [], e: [] };
+    var shift = 0;
+    var k = from;
+    for (var i = 0; i < T.pre.n; i++) {
+        var at = T.pre.s[i];
+        var ce = T.pre.e[i];
+        while (k < S.nat.length && S.nat[k].b <= at + S.tol) {
+            shift += S.nat[k].b - S.nat[k].a;
+            k++;
+        }
+        while (k < S.nat.length && S.nat[k].a < ce - S.tol) {
+            var r = S.nat[k];
+            if (r.a > at + S.tol) {
+                out.s.push(at - shift);
+                out.e.push(r.a - shift);
+            }
+            at = r.b;
+            if (r.b >= ce - S.tol) break; // la plage peut deborder sur le clip suivant
+            shift += r.b - r.a;
+            k++;
+        }
+        if (at < ce - S.tol) {
+            out.s.push(at - shift);
+            out.e.push(ce - shift);
+        }
+    }
+    return out;
+}
+
+/** Toutes les pistes sont-elles dans l'etat attendu apres l'extraction des plages de rang >= from ? */
+function adr_nativeStateIs(S, from) {
+    for (var t = 0; t < S.tracks.length; t++) {
+        var now = adr_snapshot(S.tracks[t].dom);
+        var want = adr_piecesFrom(S, S.tracks[t], from);
+        if (!adr_sameStarts(now.s, want.s, S.tol) || !adr_sameStarts(now.e, want.e, S.tol)) return false;
+    }
+    return true;
+}
+
+/** Point d'entree ou de sortie actuel, en ticks. */
+function adr_readMark(S, isIn) {
+    return adr_num(isIn ? S.seq.getInPoint() : S.seq.getOutPoint()) * ADR_TPS;
+}
+
+function adr_markIsAt(S, isIn, tick) {
+    return adr_abs(adr_readMark(S, isIn) - tick) <= ADR_MARK_TOL;
+}
+
+function adr_putMark(S, isIn, tick) {
+    try {
+        if (isIn) S.seq.setInPoint(tick / ADR_TPS);
+        else S.seq.setOutPoint(tick / ADR_TPS);
+    } catch (e) {}
+}
+
+/** Pose un point exactement sur une image : en secondes, sinon par timecode. */
+function adr_setMark(S, isIn, tick) {
+    if (!S.markTc) {
+        adr_putMark(S, isIn, tick);
+        if (adr_markIsAt(S, isIn, tick)) return true;
+    }
+    var methods = (S.markTc ? [S.markTc] : []).concat(S.tcMethods);
     for (var m = 0; m < methods.length; m++) {
         var tc = adr_tc(S, tick, methods[m]);
         if (!tc) continue;
         try {
-            T.qe.razor(tc);
+            if (isIn) S.qeSeq.setInPoint(tc);
+            else S.qeSeq.setOutPoint(tc);
         } catch (e) {
-            S.lastRazorError = e.toString();
             continue;
         }
-        if (T.dom.clips.numItems > before) {
-            if (!S.razorMethod) {
-                // Premier succes : on verifie que la coupe est bien tombee ou on
-                // l'a demandee, pas seulement qu'il y a un clip de plus.
-                if (!adr_hasEditAt(T.dom, tick, S.tol)) {
-                    adr_stop(S, 'RAZOR_MISPLACED',
-                        'Le rasoir a coupe ailleurs que prevu (timecode ' + tc + '). Arret avant toute suppression.');
-                    return false;
-                }
-                S.razorMethod = methods[m];
-                S.log.push('rasoir : methode ' + methods[m] + ', exemple ' + tc);
-            }
+        if (adr_markIsAt(S, isIn, tick)) {
+            S.markTc = methods[m];
             return true;
         }
     }
     return false;
+}
+
+/** Le point est-il revenu a sa valeur d'origine, a une demi-image pres ? */
+function adr_markRestored(S, isIn, tick) {
+    var now = adr_readMark(S, isIn);
+    if (tick >= 0) return adr_abs(now - tick) <= S.tb / 2;
+    // non pose a l'origine : retire, ou a defaut place au bord de la sequence
+    return now < 0 || adr_abs(now - adr_edge(S, isIn)) <= S.tb / 2;
+}
+
+function adr_edge(S, isIn) {
+    return isIn ? 0 : adr_num(S.seq.end);
+}
+
+/**
+ * Remet les deux points comme avant la coupe native. Poser l'un peut effacer ou
+ * deplacer l'autre : on relit les deux ensemble, et on recommence une fois.
+ */
+function adr_restoreMarks(S, marks) {
+    var list = [[true, marks.i], [false, marks.o]];
+    for (var round = 0; round < 2; round++) {
+        for (var m = 0; m < 2; m++) {
+            var isIn = list[m][0];
+            var tick = list[m][1];
+            if (tick >= 0 && adr_setMark(S, isIn, tick)) continue;
+            adr_putMark(S, isIn, tick >= 0 ? tick : ADR_MARK_UNSET * ADR_TPS);
+            if (tick < 0 && !adr_markRestored(S, isIn, tick)) adr_putMark(S, isIn, adr_edge(S, isIn));
+        }
+        if (adr_markRestored(S, true, marks.i) && adr_markRestored(S, false, marks.o)) return;
+    }
+    S.marksLost = true;
+    S.log.push('points d entree / sortie : impossibles a remettre comme avant');
+}
+
+/** Cible toutes les pistes a couper. Rend faux si Premiere ne le permet pas. */
+function adr_targetTracks(S) {
+    S.targets = [];
+    try {
+        for (var i = 0; i < S.tracks.length; i++) {
+            var tr = S.tracks[i].dom;
+            S.targets.push(tr.isTargeted() ? true : false);
+            tr.setTargeted(true, true);
+            if (!tr.isTargeted()) return false;
+        }
+    } catch (e) {
+        return false;
+    }
+    return true;
+}
+
+/** Commence la coupe native si elle convient a ce plan et a ce Premiere. */
+function adr_startNative(S) {
+    if (S.nativeTried || S.plan.mode !== 'delete' || !S.sameRanges) return false;
+    S.nativeTried = true;
+    if (typeof S.qeSeq.extract !== 'function') {
+        S.log.push('coupe native : indisponible dans ce Premiere, coupe piste par piste');
+        return false;
+    }
+    S.marks = { i: adr_readMark(S, true), o: adr_readMark(S, false) };
+    if (!adr_targetTracks(S)) {
+        S.log.push('coupe native : ciblage des pistes refuse, coupe piste par piste');
+        adr_endNative(S);
+        return false;
+    }
+    S.nat = adr_mergeTouching(S.sil.A);
+    S.ni = S.nat.length - 1;
+    for (var t = 0; t < S.tracks.length; t++) {
+        var pre = S.tracks[t].pre;
+        S.tracks[t].nat = { n: pre.n, end: pre.n ? pre.e[pre.n - 1] : 0 };
+    }
+    S.log.push('coupe native : ' + S.nat.length + ' plage(s), une action pour toutes les pistes');
+    return true;
+}
+
+/** Remet le ciblage des pistes et les points d'entree / sortie d'origine. */
+function adr_endNative(S) {
+    if (!S.marks) return;
+    var marks = S.marks;
+    S.marks = null;
+    for (var i = 0; i < S.targets.length; i++) {
+        try {
+            S.tracks[i].dom.setTargeted(S.targets[i], true);
+        } catch (e) {}
+    }
+    if (S.marksMoved) adr_restoreMarks(S, marks);
+}
+
+/** Abandonne la coupe native : les silences pas encore extraits seront coupes piste par piste. */
+function adr_leaveNative(S, why) {
+    adr_endNative(S);
+    var last = S.nat[S.ni].b;
+    var left = [];
+    for (var i = 0; i < S.sil.A.length && S.sil.A[i].b <= last; i++) left.push(S.sil.A[i]);
+    S.log.push('coupe native : ' + why + ', ' + left.length + ' silence(s) coupe(s) piste par piste');
+    S.sil = { V: left, A: left };
+    S.bounds = { V: adr_bounds(left), A: adr_bounds(left) };
+    S.razorTotal = 0;
+    S.phase = 'scan';
+    S.ti = 0;
+}
+
+/** Variation attendue du nombre de clips d'une piste quand la plage r est extraite. */
+function adr_countChange(S, T, r) {
+    var P = T.pre;
+    var d = 0;
+    for (var i = adr_lowerBound(P.e, r.a + S.tol); i < P.n && P.s[i] < r.b - S.tol; i++) {
+        var before = P.s[i] < r.a - S.tol;
+        var after = P.e[i] > r.b + S.tol;
+        if (before && after) d++;
+        else if (!before && !after) d--;
+    }
+    return d;
+}
+
+/** Fin attendue d'une piste, qui finissait a `end`, une fois la plage r extraite. */
+function adr_endAfter(S, T, end, r) {
+    if (end <= r.a + S.tol) return end;
+    if (end > r.b + S.tol) return end - (r.b - r.a);
+    // la piste finit dans la plage : il reste le dernier clip commence avant elle
+    for (var i = T.pre.n - 1; i >= 0; i--) {
+        if (T.pre.s[i] < r.a - S.tol) return T.pre.e[i] < r.a ? T.pre.e[i] : r.a;
+    }
+    return 0;
+}
+
+/** La plage r vient d'etre extraite : chaque piste a-t-elle change comme prevu ? */
+function adr_extractOk(S, r) {
+    var ok = true;
+    for (var t = 0; t < S.tracks.length; t++) {
+        var T = S.tracks[t];
+        var was = T.nat;
+        var now = { n: T.dom.clips.numItems, end: adr_trackEnd(T.dom) };
+        if (now.n !== was.n + adr_countChange(S, T, r)) ok = false;
+        if (adr_abs(now.end - adr_endAfter(S, T, was.end, r)) > S.tol) ok = false;
+        T.natNow = now;
+    }
+    if (ok && !S.nativeProven) {
+        ok = adr_nativeStateIs(S, S.ni);
+        S.nativeProven = ok;
+    }
+    if (!ok) return false;
+    for (t = 0; t < S.tracks.length; t++) S.tracks[t].nat = S.tracks[t].natNow;
+    return true;
+}
+
+/** Une extraction n'a pas donne le resultat attendu : revient a l'etat d'avant, ou s'arrete. */
+function adr_recoverNative(S) {
+    if (adr_nativeStateIs(S, S.ni + 1)) {
+        S.dirty = S.extracted > 0;
+        adr_leaveNative(S, 'Extraire sans effet' + (S.extractError ? ' (' + S.extractError + ')' : ''));
+        return;
+    }
+    try {
+        qe.project.undo();
+    } catch (e) {}
+    for (var t = 0; t < S.tracks.length; t++) adr_refreshTrack(S, S.tracks[t]);
+    if (!adr_undoWasClean(S) || !adr_nativeStateIs(S, S.ni + 1)) {
+        adr_stop(S, 'UNDO_UNEXPECTED',
+            'Une extraction a donne un resultat inattendu et son annulation n a pas remis la timeline comme avant.');
+        return;
+    }
+    S.dirty = S.extracted > 0;
+    adr_leaveNative(S, 'resultat inattendu, annule');
+}
+
+/** Etape 1 bis : un silence, retire de toutes les pistes en une action. */
+function adr_unitExtract(S) {
+    var t;
+    if (S.ni < 0) {
+        for (t = 0; t < S.tracks.length; t++) S.tracks[t].exp = adr_piecesFrom(S, S.tracks[t], 0);
+        adr_endNative(S);
+        S.razorTotal = 0;
+        S.phase = 'verify';
+        S.ti = 0;
+        return;
+    }
+    var r = S.nat[S.ni];
+    var concerned = false;
+    for (t = 0; t < S.tracks.length; t++) if (S.tracks[t].nat.end > r.a + S.tol) concerned = true;
+    if (!concerned) { // plus aucun clip a partir d'ici : rien a retirer
+        S.ni--;
+        return;
+    }
+    S.marksMoved = true;
+    // poser un point peut deplacer l'autre : on relit les deux ensemble
+    var placed = adr_setMark(S, true, r.a) && adr_setMark(S, false, r.b) && adr_markIsAt(S, true, r.a);
+    if (!placed) {
+        adr_leaveNative(S, 'points d entree / sortie impossibles a poser a l image pres');
+        return;
+    }
+    S.extractError = '';
+    S.dirty = true;
+    try {
+        S.qeSeq.extract();
+    } catch (e) {
+        S.extractError = e.toString();
+    }
+    if (!adr_extractOk(S, r)) {
+        adr_recoverNative(S);
+        return;
+    }
+    S.extracted++;
+    S.ni--;
+}
+
+/** Fin de message d'un arret : ce qui a deja quitte la timeline. */
+function adr_removedNote(S) {
+    if (!S.extracted) return 'Rien n a ete supprime.';
+    return S.extracted + ' silence(s) deja retire(s) de toutes les pistes, qui restent synchrones.';
+}
+
+/** Un instant en clair : numero d'image et secondes. */
+function adr_at(S, tick) {
+    return 'image ' + Math.round(tick / S.tb) + ' (' + (tick / ADR_TPS).toFixed(3) + ' s)';
+}
+
+/** Relit les objets d'une piste : ils peuvent perimer apres une annulation. */
+function adr_refreshTrack(S, T) {
+    var audio = T.kind === 'A';
+    T.dom = audio ? S.seq.audioTracks[T.index] : S.seq.videoTracks[T.index];
+    T.qe = audio ? S.qeSeq.getAudioTrackAt(T.index) : S.qeSeq.getVideoTrackAt(T.index);
+}
+
+/** Les debuts de clips lus sur la piste sont-ils exactement ceux attendus ? */
+function adr_sameStarts(starts, expected, tol) {
+    if (starts.length !== expected.length) return false;
+    for (var i = 0; i < starts.length; i++) {
+        if (adr_abs(starts[i] - expected[i]) > tol) return false;
+    }
+    return true;
+}
+
+/** Premier debut de clip absent de la liste triee `known`, ou -1. */
+function adr_newStart(starts, known, tol) {
+    for (var i = 0; i < starts.length; i++) {
+        var k = adr_lowerBound(known, starts[i] - tol);
+        if (k >= known.length || known[k] > starts[i] + tol) return starts[i];
+    }
+    return -1;
+}
+
+/** Apres une annulation : meme sequence active, et la sauvegarde existe toujours. */
+function adr_undoWasClean(S) {
+    var act = app.project.activeSequence;
+    return !!act && String(act.sequenceID) === String(S.seq.sequenceID) &&
+        (!S.backupId || adr_sequenceExists(S.backupId));
+}
+
+/**
+ * Annule une coupe tombee au mauvais endroit et controle le resultat.
+ * Rend vrai si l'on peut essayer une autre methode. Si Premiere n'annule rien,
+ * la coupe en trop est notee et le travail continue : elle ne deplace rien.
+ */
+function adr_undoCut(S, T, tick, method, tc) {
+    var after = adr_snapshot(T.dom).s;
+    var landed = adr_newStart(after, T.starts, S.tol);
+    S.misplaced = 'timecode ' + tc + ', demande ' + adr_at(S, tick) +
+        ', obtenu ' + (landed < 0 ? 'inconnu' : adr_at(S, landed));
+    if (S.misplacedCount < 6) S.log.push('rasoir : methode ' + method + ' ecartee sur ' + T.label + ' (' + S.misplaced + ')');
+    S.misplacedCount++;
+
+    try {
+        qe.project.undo();
+    } catch (e) {}
+
+    if (!adr_undoWasClean(S)) {
+        adr_stop(S, 'UNDO_UNEXPECTED',
+            'L annulation d une coupe mal placee a touche autre chose que la timeline. ' + adr_removedNote(S));
+        return false;
+    }
+    adr_refreshTrack(S, T);
+    var back = adr_snapshot(T.dom).s;
+    if (adr_sameStarts(back, T.starts, S.tol)) return true;
+    if (landed >= 0 && adr_sameStarts(back, after, S.tol)) {
+        T.starts.splice(adr_lowerBound(T.starts, landed), 0, landed);
+        S.strays.push(T.label + ' ' + adr_at(S, landed));
+        S.log.push('coupe en trop laissee sur ' + T.label + ' : ' + adr_at(S, landed));
+        return true;
+    }
+    adr_stop(S, 'UNDO_UNEXPECTED',
+        'La piste ' + T.label + ' n est pas revenue a son etat precedent apres l annulation d une coupe. ' + adr_removedNote(S));
+    return false;
+}
+
+/** Essaie chaque methode de timecode et controle ou la coupe est tombee. */
+function adr_tryRazor(S, T, tick) {
+    var methods = S.razorMethod ? [S.razorMethod] : [];
+    var m;
+    for (m = 0; m < S.tcMethods.length; m++) {
+        if (S.tcMethods[m] !== S.razorMethod) methods.push(S.tcMethods[m]);
+    }
+    var tried = {};
+    for (m = 0; m < methods.length; m++) {
+        var tc = adr_tc(S, tick, methods[m]);
+        if (!tc || tried['t' + tc]) continue;
+        tried['t' + tc] = true;
+        var before = T.dom.clips.numItems;
+        var wasDirty = S.dirty;
+        var strays = S.strays.length;
+        S.dirty = true;
+        try {
+            T.qe.razor(tc);
+        } catch (e) {
+            S.lastRazorError = e.toString();
+        }
+        if (T.dom.clips.numItems <= before) {
+            S.dirty = wasDirty;
+            continue;
+        }
+        if (adr_hasEditAt(T.dom, tick, S.tol)) {
+            T.starts.splice(adr_lowerBound(T.starts, tick), 0, tick);
+            if (S.razorMethod !== methods[m]) {
+                S.razorMethod = methods[m];
+                if (!S.methodSeen[methods[m]]) S.log.push('rasoir : methode ' + methods[m] + ', exemple ' + tc);
+                S.methodSeen[methods[m]] = true;
+            }
+            return true;
+        }
+        if (!adr_undoCut(S, T, tick, methods[m], tc)) return false;
+        if (S.strays.length === strays) S.dirty = wasDirty; // annulee et verifiee
+    }
+    return false;
+}
+
+/**
+ * Dernier recours pour une sequence au format d'affichage inconnu : passe
+ * l'affichage au timecode normalise le plus proche. La cadence, elle, ne doit
+ * pas changer ; si elle bouge, on arrete tout.
+ */
+function adr_normalizeFormat(S) {
+    if (S.formatTried || adr_knownFormat(S.fmt)) return false;
+    S.formatTried = true;
+    var target = ADR_TC_FORMATS[Math.round(S.fps)];
+    if (!target) return false;
+
+    var read = function () {
+        try {
+            return S.seq.getSettings().videoDisplayFormat;
+        } catch (e) {
+            return 0;
+        }
+    };
+    try {
+        S.seq.videoDisplayFormat = target;
+    } catch (e1) {}
+    if (read() !== target) {
+        try {
+            var st = S.seq.getSettings();
+            st.videoDisplayFormat = target;
+            S.seq.setSettings(st);
+        } catch (e2) {}
+    }
+    if (adr_num(S.seq.timebase) !== S.tb) {
+        adr_stop(S, 'TIMEBASE_CHANGED',
+            'Premiere a change la cadence de la sequence en meme temps que son format d affichage. ' + adr_removedNote(S));
+        return false;
+    }
+    if (read() !== target) {
+        S.log.push('format d affichage : ' + S.fmt + ' conserve, Premiere refuse ' + target);
+        return false;
+    }
+    S.log.push('format d affichage : ' + S.fmt + ' remplace par ' + target + ', cadence inchangee');
+    S.fmt = target;
+    S.razorMethod = null;
+    S.methodSeen = {};
+    S.tcMethods = adr_tcMethods(S);
+    return true;
+}
+
+/**
+ * Pose un point de montage sur une piste et verifie qu'il est tombe la ou on
+ * l'a demande. Rend vrai si la coupe est en place.
+ */
+function adr_razor(S, T, tick) {
+    if (!S.methodSeen) {
+        S.methodSeen = {};
+        S.misplacedCount = 0;
+    }
+    if (!T.starts) T.starts = adr_snapshot(T.dom).s;
+    S.misplaced = '';
+    var ok = adr_tryRazor(S, T, tick);
+    if (!ok && S.phase !== 'error' && adr_normalizeFormat(S)) {
+        adr_refreshTrack(S, T);
+        ok = adr_tryRazor(S, T, tick);
+    }
+    if (!ok && S.phase !== 'error' && S.misplaced) {
+        adr_stop(S, 'RAZOR_MISPLACED',
+            'Le rasoir coupe ailleurs que prevu quelle que soit la methode (' + S.misplaced + '). ' + adr_removedNote(S));
+    }
+    return ok;
 }
 
 /** Etape 2 : un point de coupe. */
@@ -958,7 +1522,7 @@ function adr_unitRazor(S) {
         if (!S.razorMethod && S.razorFailed >= 3) {
             adr_stop(S, 'RAZOR_FAILED',
                 'Premiere refuse les points de coupe (rasoir sans effet' +
-                (S.lastRazorError ? ' : ' + S.lastRazorError : '') + '). Rien n a ete supprime.');
+                (S.lastRazorError ? ' : ' + S.lastRazorError : '') + '). ' + adr_removedNote(S));
         }
     }
 }
@@ -1020,11 +1584,15 @@ function adr_unitRescan(S) {
 
     if (S.unsplit > 0 && removing) {
         adr_stop(S, 'RAZOR_INCOMPLETE',
-            S.unsplit + ' point(s) de coupe n ont pas pu etre poses. Rien n a ete supprime : ' +
-            'la timeline contient seulement des coupes en plus.');
+            S.unsplit + ' point(s) de coupe n ont pas pu etre poses. ' + adr_removedNote(S) +
+            ' La timeline contient aussi des coupes en plus.');
         return;
     }
     if (!removing) {
+        if (S.unsplit) {
+            S.mismatch += S.unsplit;
+            S.mismatchNotes.push(S.unsplit + ' point(s) de coupe n ont pas pu etre poses');
+        }
         S.phase = 'verify';
         S.ti = 0;
         return;
@@ -1095,6 +1663,7 @@ function adr_unitRemove(S) {
         }
     }
 
+    S.dirty = true;
     try {
         c.remove(ripple, false);
     } catch (eR) {
@@ -1275,8 +1844,8 @@ function adr_isAudioItem(item) {
 }
 
 /** Couple video / audio lie : pistes et sources. Survit a la coupe et au resserrement. */
-function adr_pairBase(vIndex, aIndex, v, a) {
-    return 'V' + vIndex + 'A' + aIndex + '|' + adr_nodeId(v) + '|' + adr_nodeId(a);
+function adr_pairBase(vIndex, aIndex, vNode, aNode) {
+    return 'V' + vIndex + 'A' + aIndex + '|' + vNode + '|' + aNode;
 }
 
 /** Decalage de synchro entre la video et l'audio d'un couple (ticks). */
@@ -1289,16 +1858,22 @@ function adr_pairDelta(v, a) {
 // une sequence a 60 i/s), ce qui fait bouger la synchro d'une ou deux images.
 var ADR_LINK_SLACK = ADR_TPS / 4;
 
+/** Source d'un morceau, lue une seule fois dans Premiere. */
+function adr_pieceNode(T, i) {
+    if (T.nodes[i] === undefined) T.nodes[i] = adr_nodeId(T.dom.clips[i]);
+    return T.nodes[i];
+}
+
 /**
- * Ces deux morceaux etaient-ils lies avant la coupe ? Memes pistes et memes
- * sources qu'un couple note. Le decalage de synchro ne sert qu'a departager
- * plusieurs couples des memes sources sur les memes pistes.
+ * Ces deux morceaux (piste, rang) etaient-ils lies avant la coupe ? Memes pistes
+ * et memes sources qu'un couple note. Le decalage de synchro ne sert qu'a
+ * departager plusieurs couples des memes sources sur les memes pistes.
  */
-function adr_wasLinked(S, vIndex, aIndex, v, a) {
-    var list = S.linkKeys[adr_pairBase(vIndex, aIndex, v, a)];
+function adr_wasLinked(S, V, vi, A, ai) {
+    var list = S.linkKeys[adr_pairBase(V.index, A.index, adr_pieceNode(V, vi), adr_pieceNode(A, ai))];
     if (!list) return false;
     if (list.length === 1) return true;
-    var d = adr_pairDelta(v, a);
+    var d = adr_pairDelta(V.dom.clips[vi], A.dom.clips[ai]);
     for (var i = 0; i < list.length; i++) {
         if (adr_abs(list[i] - d) <= ADR_LINK_SLACK) return true;
     }
@@ -1307,7 +1882,7 @@ function adr_wasLinked(S, vIndex, aIndex, v, a) {
 
 /** Note un couple ; rend true s'il est nouveau. */
 function adr_notePair(S, vIndex, aIndex, v, a) {
-    var base = adr_pairBase(vIndex, aIndex, v, a);
+    var base = adr_pairBase(vIndex, aIndex, adr_nodeId(v), adr_nodeId(a));
     var d = adr_pairDelta(v, a);
     var list = S.linkKeys[base];
     if (!list) {
@@ -1322,6 +1897,14 @@ function adr_notePair(S, vIndex, aIndex, v, a) {
     return true;
 }
 
+/** Relit les bornes de toutes les pistes : la suite travaille sur ces nombres. */
+function adr_photoTracks(S) {
+    for (var t = 0; t < S.tracks.length; t++) {
+        S.tracks[t].now = adr_snapshot(S.tracks[t].dom);
+        S.tracks[t].nodes = [];
+    }
+}
+
 /** Piste video (parmi celles traitees) qui porte ce clip, ou -1. */
 function adr_videoTrackOf(S, item) {
     var s = adr_num(item.start.ticks);
@@ -1330,12 +1913,9 @@ function adr_videoTrackOf(S, item) {
     for (var t = 0; t < S.tracks.length; t++) {
         var T = S.tracks[t];
         if (T.kind !== 'V') continue;
-        var clips = T.dom.clips;
-        for (var i = 0; i < clips.numItems; i++) {
-            var c = clips[i];
-            if (adr_abs(adr_num(c.start.ticks) - s) <= S.tol && adr_abs(adr_num(c.end.ticks) - e) <= S.tol && adr_nodeId(c) === node) {
-                return T.index;
-            }
+        var i = adr_lowerBound(T.now.s, s - S.tol);
+        if (i < T.now.n && T.now.s[i] <= s + S.tol && adr_abs(T.now.e[i] - e) <= S.tol && adr_pieceNode(T, i) === node) {
+            return T.index;
         }
     }
     return -1;
@@ -1352,6 +1932,7 @@ function adr_recordLinks(S) {
     S.linkPairs = 0;
     S.linkApi = typeof S.seq.linkSelection === 'function' && typeof S.seq.unlinkSelection === 'function';
     if (!S.linkApi) return;
+    adr_photoTracks(S);
     for (var t = 0; t < S.tracks.length; t++) {
         var A = S.tracks[t];
         if (A.kind !== 'A') continue;
@@ -1389,79 +1970,72 @@ function adr_clearSelection(seq) {
 }
 
 
-/** Clip d'une piste traitee aux bornes donnees (ticks), ou null. */
-function adr_clipAt(S, kind, index, s, e) {
-    for (var t = 0; t < S.tracks.length; t++) {
-        var T = S.tracks[t];
-        if (T.kind !== kind || T.index !== index) continue;
-        var clips = T.dom.clips;
-        for (var i = 0; i < clips.numItems; i++) {
-            var c = clips[i];
-            var cs = adr_num(c.start.ticks);
-            if (cs > s + S.tol) break;
-            if (adr_abs(cs - s) <= S.tol && adr_abs(adr_num(c.end.ticks) - e) <= S.tol) return c;
-        }
-    }
-    return null;
-}
-
 /**
- * Selectionne exactement ces clips. La selection est faite et defaite clip par
- * clip, avec mise a jour de l'interface : selon les versions, Premiere ne
- * compte pas autrement les clips selectionnes par script, et un groupe pourrait
- * rester selectionne au moment de lier le suivant.
+ * Selectionne exactement ces clips. Redessiner l'interface a chaque clip coute
+ * cher sur une longue timeline : en mode discret (S.quiet), seul le dernier la
+ * met a jour. Le premier groupe relie verifie que Premiere l'accepte ; sinon on
+ * revient a une mise a jour par clip.
  */
 function adr_selectOnly(S, items) {
     adr_deselectOurs(S);
     adr_clearSelection(S.seq);
+    S.ourSelection = items;
+    adr_setSelected(S, items, true);
+}
+
+function adr_setSelected(S, items, on) {
     for (var i = 0; i < items.length; i++) {
         try {
-            items[i].setSelected(true, true);
+            items[i].setSelected(on, !S.quiet || i === items.length - 1);
         } catch (e) {}
-        S.ourSelection.push(items[i]);
     }
 }
 
 function adr_deselectOurs(S) {
     var list = S.ourSelection || [];
-    for (var i = 0; i < list.length; i++) {
-        try {
-            list[i].setSelected(false, true);
-        } catch (e) {}
-    }
     S.ourSelection = [];
+    adr_setSelected(S, list, false);
+}
+
+/** Abandonne le mode discret : l'interface sera mise a jour a chaque clip. */
+function adr_loudSelection(S) {
+    S.quiet = false;
+    S.log.push('selection discrete refusee par Premiere, mise a jour de l interface a chaque clip');
+}
+
+/** Nombre de clips selectionnes vus par Premiere, ou -1 s'il ne repond pas. */
+function adr_selectedCount(seq) {
+    try {
+        return seq.getSelection().length;
+    } catch (e) {
+        return -1;
+    }
 }
 
 /**
- * Clips d'une piste traitee qui chevauchent [s, e] de plus que la tolerance.
+ * Rangs des clips d'une piste qui chevauchent [s, e] de plus que la tolerance.
  * Apres la coupe, toutes les pistes sont tranchees aux memes instants : deux
  * morceaux qui se chevauchent viennent du meme passage garde, meme si l'un
  * commence ou finit plus tard (camera lancee apres l'autre).
  */
-function adr_clipsOver(S, kind, index, s, e) {
+function adr_clipsOver(S, T, s, e) {
     var out = [];
-    for (var t = 0; t < S.tracks.length; t++) {
-        var T = S.tracks[t];
-        if (T.kind !== kind || T.index !== index) continue;
-        var clips = T.dom.clips;
-        for (var i = 0; i < clips.numItems; i++) {
-            var c = clips[i];
-            var cs = adr_num(c.start.ticks);
-            if (cs >= e - S.tol) break;
-            var ce = adr_num(c.end.ticks);
-            if (Math.min(ce, e) - Math.max(cs, s) > S.tol) out.push(c);
-        }
+    var P = T.now;
+    for (var i = adr_lowerBound(P.e, s + S.tol); i < P.n && P.s[i] < e - S.tol; i++) {
+        if (Math.min(P.e[i], e) - Math.max(P.s[i], s) > S.tol) out.push(i);
     }
     return out;
 }
 
-/** Clips actuels d'un groupe (membres reperes par piste et bornes), ou null si l'un manque. */
+/** Clips actuels d'un groupe, ou null si l'un d'eux n'est plus a sa place. */
 function adr_groupItems(S, g) {
     var out = [];
     for (var i = 0; i < g.members.length; i++) {
         var m = g.members[i];
-        var c = adr_clipAt(S, m.kind, m.index, m.s, m.e);
-        if (!c) return null;
+        var T = S.tracks[m.t];
+        var c = m.i < T.dom.clips.numItems ? T.dom.clips[m.i] : null;
+        if (!c || adr_abs(adr_num(c.start.ticks) - T.now.s[m.i]) > S.tol ||
+            adr_abs(adr_num(c.end.ticks) - T.now.e[m.i]) > S.tol) return null;
         out.push(c);
     }
     return out;
@@ -1482,6 +2056,7 @@ function adr_sameClip(S, a, b) {
  */
 function adr_groupExact(S, items) {
     var ref = null;
+    S.lastBare = false; // vrai si le clip video relu n'a plus aucun lien
     for (var i = 0; i < items.length; i++) {
         if (!adr_isAudioItem(items[i])) {
             ref = items[i];
@@ -1500,6 +2075,7 @@ function adr_groupExact(S, items) {
     for (var j = 0; j < li.numItems; j++) {
         if (!adr_sameClip(S, li[j], ref)) others.push(li[j]);
     }
+    S.lastBare = !others.length;
     if (others.length !== items.length - 1) return false;
     var used = [];
     for (var k = 0; k < items.length; k++) {
@@ -1517,96 +2093,133 @@ function adr_groupExact(S, items) {
     return true;
 }
 
+// Temps accorde a la relecture des liens. Sur certains projets un seul appel a
+// getLinkedItems prend plusieurs secondes : au-dela, on cesse de controler
+// chaque morceau et le journal dit combien l'ont ete.
+var ADR_CHECK_BUDGET = 20000;
+
+// Le journal resume aussi l'etat des liens : ce n'est qu'un releve, il doit rester bref.
+var ADR_REPORT_BUDGET = 2000;
+
+// Autant de morceaux relus d'affilee sans aucun lien, et aucun bon : le rasoir
+// les a tous casses, inutile de relire les suivants un par un.
+var ADR_BARE_SAMPLE = 25;
+
+/** Controle chronometre d'un groupe ; null si le temps de controle est epuise. */
+function adr_checkGroup(S, items, force) {
+    if (!force && S.checkMs >= ADR_CHECK_BUDGET) return null;
+    var t0 = adr_now();
+    var ok = adr_groupExact(S, items);
+    S.checkMs += adr_now() - t0;
+    return ok;
+}
+
 /**
  * Etape 1 de la liaison : reconstitue chaque groupe d'origine a chaque position.
  * Un groupe peut compter plusieurs videos (ex. webcam + capture d'ecran liees
  * ensemble) : on part d'un morceau video, on ajoute les morceaux audio qui lui
  * etaient lies, puis les autres videos liees a ces audios, et ainsi de suite.
  * Les groupes deja exacts sont laisses tels quels ; les autres sont notes par
- * positions (les objets de Premiere ne survivent pas aux changements de liens).
+ * piste et rang (les objets de Premiere ne survivent pas aux changements de
+ * liens, mais l'ordre des clips, lui, ne bouge plus).
  */
 function adr_unitRelink(S) {
-    if (!S.linkApi || !S.linkPairs) {
+    // Plages differentes a l'image et au son (J-Cut / L-Cut) : les morceaux
+    // n'ont plus de vis-a-vis exact, les relier souderait des passages voisins.
+    if (!S.linkApi || !S.linkPairs || !S.sameRanges) {
         S.phase = 'done';
         return;
     }
-    if (!S.relinkTodo) S.relinkTodo = [];
-    if (!S.relinkSeen) S.relinkSeen = {};
+    if (!S.photoDone) {
+        adr_photoTracks(S);
+        S.photoDone = true;
+    }
     if (S.ti >= S.tracks.length) {
         S.phase = S.relinkTodo.length ? 'unlink' : 'done';
         S.ti = 0;
         return;
     }
     var T = S.tracks[S.ti];
-    if (T.kind !== 'V' || S.oi >= T.dom.clips.numItems) {
+    if (T.kind !== 'V' || S.oi >= T.now.n) {
         S.ti++;
         S.oi = 0;
         return;
     }
-    var v = T.dom.clips[S.oi++];
-    var vs = adr_num(v.start.ticks);
-    var ve = adr_num(v.end.ticks);
-    if (S.relinkSeen[adr_pieceKey(S, 'V', T.index, vs, ve)]) return;
+    var first = S.oi++;
+    if (S.relinkSeen[S.ti + ':' + first]) return;
 
     // Composante connexe autour de ce morceau : les morceaux qui le chevauchent
     // sur les autres pistes et qui etaient lies a lui avant la coupe, puis ceux
     // qui chevauchent ces derniers, etc. Les bornes peuvent differer d'une piste
     // a l'autre (camera 2 lancee apres la camera 1).
-    var members = [{ kind: 'V', index: T.index, clip: v, s: vs, e: ve }];
+    var members = [{ t: S.ti, i: first }];
     var inGroup = {};
-    inGroup[adr_pieceKey(S, 'V', T.index, vs, ve)] = true;
-    var t;
+    inGroup[S.ti + ':' + first] = true;
     for (var q = 0; q < members.length; q++) {
         var m = members[q];
-        for (t = 0; t < S.tracks.length; t++) {
+        var M = S.tracks[m.t];
+        for (var t = 0; t < S.tracks.length; t++) {
             var O = S.tracks[t];
-            if (O.kind === m.kind) continue;
-            var over = adr_clipsOver(S, O.kind, O.index, m.s, m.e);
+            if (O.kind === M.kind) continue;
+            var over = adr_clipsOver(S, O, M.now.s[m.i], M.now.e[m.i]);
             for (var n = 0; n < over.length; n++) {
-                var c = over[n];
-                var cs = adr_num(c.start.ticks);
-                var ce = adr_num(c.end.ticks);
-                var pk = adr_pieceKey(S, O.kind, O.index, cs, ce);
-                if (inGroup[pk]) continue;
-                var linked = m.kind === 'V'
-                    ? adr_wasLinked(S, m.index, O.index, m.clip, c)
-                    : adr_wasLinked(S, O.index, m.index, c, m.clip);
+                var key = t + ':' + over[n];
+                if (inGroup[key]) continue;
+                var linked = M.kind === 'V'
+                    ? adr_wasLinked(S, M, m.i, O, over[n])
+                    : adr_wasLinked(S, O, over[n], M, m.i);
                 if (!linked) continue;
-                inGroup[pk] = true;
-                members.push({ kind: O.kind, index: O.index, clip: c, s: cs, e: ce });
+                inGroup[key] = true;
+                if (O.kind === 'V') S.relinkSeen[key] = true;
+                members.push({ t: t, i: over[n] });
             }
         }
     }
-    for (t = 0; t < members.length; t++) {
-        if (members[t].kind === 'V') S.relinkSeen[adr_pieceKey(S, 'V', members[t].index, members[t].s, members[t].e)] = true;
-    }
     if (members.length < 2) return;
-    var items = [];
-    for (t = 0; t < members.length; t++) items.push(members[t].clip);
-    if (adr_groupExact(S, items)) {
+    var g = { members: members, s: T.now.s[first], label: T.label };
+    if (adr_groupIsLinked(S, g)) {
         S.linkOk++;
         return;
     }
-    var plain = [];
-    for (t = 0; t < members.length; t++) plain.push({ kind: members[t].kind, index: members[t].index, s: members[t].s, e: members[t].e });
-    S.relinkTodo.push({ members: plain, s: vs, e: ve, label: T.label });
+    S.relinkTodo.push(g);
 }
 
-/** Repere d'un morceau : piste et bornes arrondies a l'image. */
-function adr_pieceKey(S, kind, index, s, e) {
-    return kind + index + '@' + Math.round(s / S.tb) + ':' + Math.round(e / S.tb);
+/** Ce groupe est-il deja bien lie ? Note sur le groupe s'il n'a plus aucun lien (g.bare). */
+function adr_groupIsLinked(S, g) {
+    if (!S.linkOk && S.linkBare && S.linkBad >= ADR_BARE_SAMPLE) {
+        g.bare = true;
+        return false;
+    }
+    var items = adr_groupItems(S, g);
+    var ok = items ? adr_checkGroup(S, items, false) : false;
+    if (ok === null) {
+        // temps de controle epuise : les suivants sont comme ceux deja relus
+        if (!S.linkBad) S.assumed++;
+        g.bare = S.linkBare;
+        return !S.linkBad;
+    }
+    if (ok) return true;
+    S.linkBad++;
+    g.bare = !!items && S.lastBare;
+    if (!g.bare) S.linkBare = false;
+    return false;
 }
 
-/** Etape 2 : delie d'un coup tout ce qui doit etre relie. */
+/** Etape 2 : delie d'un coup les morceaux qui portent encore un mauvais lien. */
 function adr_unitUnlink(S) {
     var all = [];
     for (var i = 0; i < S.relinkTodo.length; i++) {
+        if (S.relinkTodo[i].bare && !S.unlinkAll) continue;
         var items = adr_groupItems(S, S.relinkTodo[i]);
         if (items) all = all.concat(items);
     }
     try {
         if (all.length) {
             adr_selectOnly(S, all);
+            if (S.quiet && adr_selectedCount(S.seq) !== all.length) {
+                adr_loudSelection(S);
+                adr_selectOnly(S, all);
+            }
             S.seq.unlinkSelection();
         }
     } catch (e) {
@@ -1615,6 +2228,18 @@ function adr_unitUnlink(S) {
     adr_deselectOurs(S);
     S.phase = 'link';
     S.ki = 0;
+    S.checkMs = 0;
+}
+
+/** Relie ces clips. Rend vrai, faux, ou null si le temps de controle est epuise. */
+function adr_linkItems(S, items, unlinkFirst) {
+    try {
+        adr_selectOnly(S, items);
+        if (unlinkFirst) S.seq.unlinkSelection();
+        S.seq.linkSelection();
+    } catch (e) {}
+    adr_deselectOurs(S);
+    return adr_checkGroup(S, items, unlinkFirst || !S.linkProven);
 }
 
 /** Etape 3 : un groupe, relie et verifie. */
@@ -1625,18 +2250,23 @@ function adr_unitLink(S) {
         S.phase = 'done';
         return;
     }
-    var g = S.relinkTodo[S.ki++];
+    var g = S.relinkTodo[S.ki];
     var items = adr_groupItems(S, g);
     var ok = false;
     if (items) {
-        try {
-            adr_selectOnly(S, items);
-            S.seq.linkSelection();
-        } catch (e) {}
-        adr_deselectOurs(S);
-        ok = adr_groupExact(S, items);
+        ok = adr_linkItems(S, items, false);
+        if (ok === false && !S.linkProven && S.quiet) {
+            adr_loudSelection(S);
+            S.unlinkAll = true;
+            S.phase = 'unlink';
+            return;
+        }
+        if (ok === false && g.bare && !S.unlinkAll) ok = adr_linkItems(S, items, true);
+        if (ok) S.linkProven = true;
     }
-    if (ok) S.relinked++;
+    S.ki++;
+    if (ok === null) S.unchecked++;
+    if (ok || ok === null) S.relinked++;
     else {
         S.relinkFailed++;
         if (S.mismatchNotes.length < 12) {
@@ -1645,15 +2275,18 @@ function adr_unitLink(S) {
     }
 }
 
-/** Pour le journal : morceaux lies a au moins un autre clip, par piste video. */
+/** Pour le journal : morceaux lies a au moins un autre clip, par piste video (lecture limitee en temps). */
 function adr_linkReport(S) {
     var out = [];
+    var t0 = adr_now();
     for (var t = 0; t < S.tracks.length; t++) {
         var T = S.tracks[t];
         if (T.kind !== 'V') continue;
         var clips = T.dom.clips;
+        var n = clips.numItems;
         var linked = 0;
-        for (var i = 0; i < clips.numItems; i++) {
+        var i = 0;
+        for (; i < n && adr_now() - t0 < ADR_REPORT_BUDGET; i++) {
             try {
                 var li = clips[i].getLinkedItems();
                 var others = 0;
@@ -1661,9 +2294,18 @@ function adr_linkReport(S) {
                 if (others) linked++;
             } catch (e) {}
         }
-        out.push(T.label + ' ' + linked + '/' + clips.numItems);
+        out.push(T.label + ' ' + linked + '/' + i + (i < n ? ' lus sur ' + n : ''));
     }
     return out.join(', ');
+}
+
+/** Pour le journal : duree de chaque phase, de la plus longue a la plus courte. */
+function adr_timeReport(S) {
+    var list = [];
+    for (var k in S.times) if (S.times.hasOwnProperty(k) && S.times[k] >= 100) list.push([k, S.times[k]]);
+    list.sort(function (a, b) { return b[1] - a[1]; });
+    for (var i = 0; i < list.length; i++) list[i] = list[i][0] + ' ' + (list[i][1] / 1000).toFixed(1) + ' s';
+    return list.join(', ');
 }
 
 function adr_progress(S) {
@@ -1683,6 +2325,9 @@ function adr_progress(S) {
     } else if (S.phase === 'scan' || S.phase === 'rescan' || S.phase === 'verify') {
         done = S.ti;
         total = S.tracks.length;
+    } else if (S.phase === 'extract') {
+        total = S.nat.length;
+        done = total - 1 - S.ni;
     } else if (S.phase === 'razor') {
         done = S.razorDone;
         total = S.razorTotal;
@@ -1707,6 +2352,21 @@ function adr_progress(S) {
     return { done: done, total: total > 0 ? total : 1 };
 }
 
+/** Le plus petit pas de travail de la phase en cours. */
+function adr_unit(S) {
+    if (S.phase === 'scan') adr_unitScan(S);
+    else if (S.phase === 'extract') adr_unitExtract(S);
+    else if (S.phase === 'razor') adr_unitRazor(S);
+    else if (S.phase === 'rescan') adr_unitRescan(S);
+    else if (S.phase === 'remove') adr_unitRemove(S);
+    else if (S.phase === 'move') adr_unitMove(S);
+    else if (S.phase === 'verify') adr_unitVerify(S);
+    else if (S.phase === 'relink') adr_unitRelink(S);
+    else if (S.phase === 'unlink') adr_unitUnlink(S);
+    else if (S.phase === 'link') adr_unitLink(S);
+    else adr_stop(S, 'BAD_PHASE', 'Etat interne inconnu : ' + S.phase);
+}
+
 /**
  * Avance le travail pendant `budgetMs` millisecondes au plus, puis rend la
  * main. Le panneau rappelle tant que `finished` est faux.
@@ -1719,16 +2379,13 @@ function ADR_step(budgetMs) {
     var t0 = adr_now();
     try {
         while (S.phase !== 'done' && S.phase !== 'error') {
-            if (S.phase === 'scan') adr_unitScan(S);
-            else if (S.phase === 'razor') adr_unitRazor(S);
-            else if (S.phase === 'rescan') adr_unitRescan(S);
-            else if (S.phase === 'remove') adr_unitRemove(S);
-            else if (S.phase === 'move') adr_unitMove(S);
-            else if (S.phase === 'verify') adr_unitVerify(S);
-            else if (S.phase === 'relink') adr_unitRelink(S);
-            else if (S.phase === 'unlink') adr_unitUnlink(S);
-            else if (S.phase === 'link') adr_unitLink(S);
-            else adr_stop(S, 'BAD_PHASE', 'Etat interne inconnu : ' + S.phase);
+            var phase = S.phase;
+            var tUnit = adr_now();
+            adr_unit(S);
+            S.times[phase] = (S.times[phase] || 0) + adr_now() - tUnit;
+            if (S.phase !== phase && S.times[phase] >= 1000) {
+                S.log.push('fin de la phase ' + phase + ' : ' + (S.times[phase] / 1000).toFixed(1) + ' s');
+            }
             if (adr_now() - t0 >= budget) break;
         }
     } catch (e) {
@@ -1736,11 +2393,16 @@ function ADR_step(budgetMs) {
                  (e.line ? ' (ligne ' + e.line + ')' : ''));
     }
     var p = adr_progress(S);
+    // Les lignes nouvelles partent avec chaque etape : le panneau les ecrit au
+    // fil de l'eau, une passe interrompue laisse ainsi une trace.
+    var fresh = S.log.slice(S.logSent);
+    S.logSent = S.log.length;
     return adr_json({
         ok: true,
         phase: S.phase,
         done: p.done,
         total: p.total,
+        log: fresh,
         finished: S.phase === 'done' || S.phase === 'error'
     });
 }
@@ -1752,10 +2414,8 @@ function ADR_finish() {
     ADR_state = null;
     try {
         var complete = S.phase === 'done';
-        var removedTicks = 0;
-        if (complete && S.plan.mode === 'delete' && S.sil.A.length) {
-            removedTicks = S.sil.A[S.sil.A.length - 1].cum;
-        }
+        var removedTicks = complete && S.plan.mode === 'delete' ? S.planTicks : 0;
+        adr_endNative(S); // sans effet si la coupe native est deja close
 
         // La zone entree / sortie raccourcit avec le montage : on recale la
         // sortie pour qu'elle designe toujours la fin de la zone traitee.
@@ -1767,11 +2427,16 @@ function ADR_finish() {
             } catch (eO) {}
         }
 
+        if (S.extracted) S.log.push('plages extraites en une action : ' + S.extracted + ' / ' + S.nat.length);
         S.log.push('coupes posees : ' + (S.razorDone - S.razorFailed) + ' / ' + S.razorTotal +
                    '   clips retires : ' + S.removed + '   clips deplaces : ' + S.moved);
         if (S.linkApi && S.linkPairs) {
-            S.log.push('liens image / son : ' + S.linkOk + ' deja en place, ' + S.relinked + ' retablis' +
-                       (S.relinkFailed ? ', ' + S.relinkFailed + ' EN ECHEC' : ''));
+            if (!S.sameRanges) S.log.push('liens image / son : coupes decalees (J-Cut / L-Cut), morceaux non relies');
+            S.log.push('liens image / son : ' + S.linkOk + ' deja en place' +
+                       (S.assumed ? ' (dont ' + S.assumed + ' non relus)' : '') + ', ' + S.relinked + ' retablis' +
+                       (S.relinkFailed ? ', ' + S.relinkFailed + ' EN ECHEC' : '') +
+                       (S.unchecked ? ', dont ' + S.unchecked + ' non relus' : '') +
+                       (S.linkSkipped ? ', ' + S.linkSkipped + ' NON TRAITES (interrompu)' : ''));
             var pairs = [];
             for (var lt in S.linkTracks) if (S.linkTracks.hasOwnProperty(lt)) pairs.push(lt);
             S.log.push('  couples d\'origine : ' + pairs.join(', '));
@@ -1784,6 +2449,7 @@ function ADR_finish() {
             S.log.push('controle final : la timeline correspond au plan');
         }
         S.log.push('duree : ' + ((adr_now() - S.t0) / 1000).toFixed(1) + ' s');
+        S.log.push('  par phase : ' + adr_timeReport(S));
 
         return adr_json({
             ok: complete,
@@ -1793,30 +2459,58 @@ function ADR_finish() {
             mode: S.plan.mode,
             razorTotal: S.razorTotal,
             razorDone: S.razorDone - S.razorFailed,
+            extracted: S.extracted,
+            modified: S.dirty,
+            marksLost: S.marksLost === true,
+            linksOff: !S.sameRanges && S.linkPairs > 0,
             removed: S.removed,
             moved: S.moved,
             mismatch: S.mismatch,
             mismatchNotes: S.mismatchNotes,
             relinked: S.relinked,
             relinkFailed: S.relinkFailed,
+            linkSkipped: S.linkSkipped || 0,
             linkOk: S.linkOk,
             linkApi: S.linkApi,
             removedSeconds: removedTicks / ADR_TPS,
             lockedSkipped: S.lockedSkipped,
             backupName: S.backupName,
+            strays: S.strays,
             outMoved: outMoved,
             log: S.log
         });
     } catch (e) {
-        return adr_fail('EXCEPTION', 'finish : ' + e.toString());
+        return adr_fail('EXCEPTION', 'finish : ' + e.toString(), {
+            modified: S.dirty,
+            extracted: S.extracted,
+            backupName: S.backupName,
+            log: S.log
+        });
     }
+}
+
+/** Morceaux video dont les liens n'ont pas encore ete controles ou retablis. */
+function adr_linksLeft(S) {
+    if (!S.linkApi || !S.linkPairs || !S.sameRanges) return 0;
+    if (S.phase === 'link') return S.relinkTodo.length - S.ki;
+    var left = S.relinkTodo.length;
+    if (S.phase === 'unlink') return left;
+    for (var t = S.ti; t < S.tracks.length; t++) {
+        if (S.tracks[t].kind === 'V') left += S.tracks[t].dom.clips.numItems - (t === S.ti ? S.oi : 0);
+    }
+    return left;
 }
 
 /** Abandon demande par l'utilisateur : on rend ce qui a deja ete fait. */
 function ADR_cancel() {
     var S = ADR_state;
     if (!S) return adr_json({ ok: true, cancelled: false });
-    if (S.phase !== 'done' && S.phase !== 'error') {
+    if (S.phase === 'relink' || S.phase === 'unlink' || S.phase === 'link') {
+        // La timeline est deja coupee, resserree et controlee : seuls des liens manquent.
+        S.linkSkipped = adr_linksLeft(S);
+        adr_deselectOurs(S);
+        S.phase = 'done';
+    } else if (S.phase !== 'done' && S.phase !== 'error') {
         adr_stop(S, 'CANCELLED', 'Decoupe interrompue a la phase ' + S.phase + '.');
     }
     return ADR_finish();
@@ -1920,6 +2614,7 @@ function ADZ_listClips(tracksCsv) {
                     e: adr_num(c.end.ticks),
                     sel: adr_bool(function () { return c.isSelected(); }),
                     disabled: c.disabled === true,
+                    adjust: adr_bool(function () { return c.isAdjustmentLayer(); }),
                     motion: scale ? true : false,
                     animated: scale ? adz_isAnimated(scale) : false
                 });
@@ -2031,6 +2726,7 @@ function ADZ_begin(planPath) {
             done: 0,
             skipped: 0,
             failed: 0,
+            unread: 0,
             notes: [],
             backupName: backupName,
             cancelled: false,
@@ -2109,6 +2805,84 @@ function adz_posFor(pos0, P, k, unit) {
     return [P[0] * unit[0] + (pos0[0] - P[0] * unit[0]) * k, P[1] * unit[1] + (pos0[1] - P[1] * unit[1]) * k];
 }
 
+/** Deux valeurs d'un parametre (nombre ou [x, y]) sont-elles egales, a l'arrondi de Premiere pres ? */
+function adz_sameValue(got, want) {
+    var a = want instanceof Array ? adz_xy(got) : [adr_num(got)];
+    var b = want instanceof Array ? want : [want];
+    if (!a) return false;
+    for (var i = 0; i < b.length; i++) {
+        if (!(adr_abs(a[i] - b[i]) <= Math.max(1, adr_abs(b[i])) * 0.005)) return false;
+    }
+    return true;
+}
+
+/** Image cle la plus proche de cet instant, parmi celles rendues par getKeys(). */
+function adz_nearestKey(keys, sec) {
+    var best = null;
+    var gap = 0;
+    for (var i = 0; i < keys.length; i++) {
+        var at = adr_num(typeof keys[i] === 'object' ? keys[i].seconds : keys[i]);
+        if (best === null || adr_abs(at - sec) < gap) {
+            best = keys[i];
+            gap = adr_abs(at - sec);
+        }
+    }
+    return best;
+}
+
+/**
+ * Relit la valeur posee a un instant. Rend vrai, faux, ou null si Premiere ne
+ * sait pas la relire : on ne defait un zoom que sur une valeur reellement fausse.
+ */
+function adz_keyIs(param, keys, sec, want) {
+    var key = adz_nearestKey(keys, sec);
+    var readable = false;
+    var readers = ['getValueAtKey', 'getValueAtTime'];
+    for (var r = 0; r < readers.length; r++) {
+        var got;
+        try {
+            got = param[readers[r]](key);
+        } catch (e) {
+            continue;
+        }
+        if (got === undefined || got === null) continue;
+        readable = true;
+        if (adz_sameValue(got, want)) return true;
+    }
+    return readable ? false : null;
+}
+
+/** Raison pour laquelle les images cles d'un parametre ne conviennent pas, ou ''. */
+function adz_checkKeys(S, param, k0, v0, k1, v1) {
+    var keys = null;
+    try {
+        keys = param.getKeys();
+    } catch (e) {}
+    if (!keys) {
+        S.unread++;
+        return '';
+    }
+    if (keys.length < 2) return 'images cles refusees par Premiere';
+    var first = adz_keyIs(param, keys, k0, v0);
+    var last = adz_keyIs(param, keys, k1, v1);
+    if (first === false || last === false) return 'valeurs des images cles ignorees par Premiere';
+    if (first === null || last === null) S.unread++;
+    return '';
+}
+
+/** Pose une valeur fixe et la relit. Rend '' ou la raison de l'echec. */
+function adz_setFixed(S, param, value, what) {
+    param.setValue(value, true);
+    var got;
+    try {
+        got = param.getValue();
+    } catch (e) {
+        S.unread++;
+        return '';
+    }
+    return adz_sameValue(got, value) ? '' : what + ' ignoree par Premiere';
+}
+
 /** Pose un zoom sur un clip. Rend '' si tout va bien, sinon la raison. */
 function adz_apply(S, it) {
     var clip = adz_findClip(S, it);
@@ -2144,9 +2918,14 @@ function adz_apply(S, it) {
 
     // Zoom fixe : pas d'image cle, on change l'echelle (et la position) une fois pour toutes.
     if (adr_abs(it.from - it.to) < 0.001) {
-        scale.setValue(v0, true);
-        if (P) pos.setValue(p0, true);
-        return '';
+        S.dirty = true;
+        var refused = adz_setFixed(S, scale, v0, 'echelle');
+        if (!refused && P) refused = adz_setFixed(S, pos, p0, 'position');
+        if (refused) {
+            scale.setValue(base, true);
+            if (P) pos.setValue(pos0, true);
+        }
+        return refused;
     }
 
     var tStart = clip.start.seconds;
@@ -2164,6 +2943,7 @@ function adz_apply(S, it) {
     var k0 = inP;
     var k1 = inP + span * speed;
 
+    S.dirty = true;
     scale.setTimeVarying(true);
     adz_key(scale, k0, v0);
     adz_key(scale, k1, v1);
@@ -2173,13 +2953,9 @@ function adz_apply(S, it) {
         adz_key(pos, k1, p1);
     }
 
-    var keys = null;
-    var pkeys = null;
-    try {
-        keys = scale.getKeys();
-        if (P) pkeys = pos.getKeys();
-    } catch (eK) {}
-    if ((keys && keys.length < 2) || (P && pkeys && pkeys.length < 2)) {
+    var why = adz_checkKeys(S, scale, k0, v0, k1, v1);
+    if (!why && P) why = adz_checkKeys(S, pos, k0, p0, k1, p1);
+    if (why) {
         try {
             scale.setTimeVarying(false);
             scale.setValue(base, true);
@@ -2188,7 +2964,7 @@ function adz_apply(S, it) {
                 pos.setValue(pos0, true);
             }
         } catch (eR) {}
-        return 'images cles refusees par Premiere';
+        return why;
     }
 
     if (it.ease) {
@@ -2238,12 +3014,14 @@ function ADZ_finish() {
     if (!S) return adr_fail('NO_STATE', 'Aucun zoom en cours.');
     ADZ_state = null;
     S.log.push('zooms poses : ' + S.done + '  ignores : ' + S.skipped + '  en echec : ' + S.failed);
+    if (S.unread) S.log.push('valeurs non relues par Premiere : ' + S.unread);
     for (var i = 0; i < S.notes.length; i++) S.log.push('  ' + S.notes[i]);
     S.log.push('duree : ' + ((adr_now() - S.t0) / 1000).toFixed(1) + ' s');
     return adr_json({
         ok: !S.cancelled && S.failed === 0,
         code: S.cancelled ? 'CANCELLED' : S.failed ? 'PARTIAL' : null,
         applied: S.done,
+        modified: S.dirty === true,
         skipped: S.skipped,
         failed: S.failed,
         total: S.plan.items.length,
@@ -2614,6 +3392,7 @@ function ADB_finish() {
         ok: !S.cancelled && S.failed === 0,
         code: S.cancelled ? 'CANCELLED' : S.failed ? 'PARTIAL' : null,
         applied: S.done,
+        modified: S.done + S.failed > 0,
         failed: S.failed,
         total: S.plan.items.length,
         notes: S.notes,
@@ -2706,10 +3485,12 @@ function ADP_begin(planPath) {
         if (typeof qe === 'undefined' || !qe || !qe.project) return adr_fail('NO_QE', 'L outil de decoupe de Premiere (QE) est indisponible.');
 
         var backupName = '';
+        var backupId = '';
         if (plan.backup) {
             var bk = adr_backup(seq, plan.backupName);
             if (!bk.ok) return adr_fail('BACKUP_FAILED', 'La duplication de sauvegarde a echoue : rien n a ete modifie.');
             backupName = bk.name;
+            backupId = bk.id;
             seq = app.project.activeSequence;
             if (!seq || String(seq.sequenceID) !== plan.seqId) {
                 return adr_fail('SEQ_CHANGED', 'Premiere a change de sequence pendant la sauvegarde. Reclique dans la timeline, puis relance.',
@@ -2738,6 +3519,7 @@ function ADP_begin(planPath) {
         var S = {
             plan: plan,
             seq: seq,
+            qeSeq: qeSeq,
             tb: tb,
             tol: Math.floor(tb / 4),
             fps: ADR_TPS / tb,
@@ -2762,17 +3544,14 @@ function ADP_begin(planPath) {
             error: null,
             errorCode: null,
             backupName: backupName,
+            backupId: backupId,
+            strays: [],
             log: ['POV ' + ADR_VERSION + ' - Premiere ' + String(app.version),
                   'sequence : ' + String(seq.name) + '  plans : ' + plan.shots.length + '  pistes : ' +
                   plan.tracks.length + (backupName ? '  sauvegarde : ' + backupName : '')],
             t0: adr_now()
         };
-        if (frameRate) S.tcMethods.push('F1');
-        S.tcMethods.push('M1');
-        if (zero !== 0) {
-            if (frameRate) S.tcMethods.push('F0');
-            S.tcMethods.push('M0');
-        }
+        S.tcMethods = adr_tcMethods(S);
         // bornes des plans, en ticks, triees
         S.bounds = [];
         for (i = 0; i < plan.shots.length; i++) {
@@ -2874,6 +3653,7 @@ function adp_unitToggle(S) {
     var want = shot.cam === T.index;
     var was = c.disabled === true;
     if (was === !want) return;
+    S.dirty = true;
     try {
         c.disabled = !want;
     } catch (eD) {}
@@ -2963,6 +3743,8 @@ function ADP_finish() {
         unsplit: S.unsplit,
         mismatch: S.mismatch,
         notes: S.notes,
+        strays: S.strays,
+        modified: S.dirty === true,
         backupName: S.backupName,
         log: S.log
     });
