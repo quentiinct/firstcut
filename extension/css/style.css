@@ -93,6 +93,8 @@ svg { width: 1em; height: 1em; display: block; }
   white-space: pre-wrap;
 }
 .banner.error { border-color: rgba(239, 75, 75, .5); background: rgba(239, 75, 75, .1); color: #ffb3b3; }
+/* colle sous l'en-tete : visible meme si le panneau est defile, donc fond opaque */
+.slow-note { position: sticky; top: 60px; z-index: 5; background: #33291a; }
 
 /* --------------------------------------------------------------- structure */
 

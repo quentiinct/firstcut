@@ -291,6 +291,7 @@ extension/
   js/detect.js          détection des silences
   js/cutreport.js       bilan affiché après une découpe
   js/drive.js           boucle d'étapes et journal, communs aux outils
+  js/hostwatch.js       message quand Premiere ne répond plus
   js/app.js             déroulement (analyse, aperçu, découpe)
   js/zoomplan.js        Zoom : tirage des clips et des zooms (calcul pur)
   js/zoom.js            Zoom : écran de réglages et application

@@ -33,6 +33,8 @@
   var STEP_MS = 1500;
   // Pendant une longue phase, une ligne d'avancement est ecrite au journal a ce rythme.
   var JOURNAL_MS = 60000;
+  // au-dela, une simple lecture de la timeline n'est plus normale
+  var SLOW_MS = 15000;
 
   var PHASES = {
     scan: 'Lecture de la timeline',
@@ -202,9 +204,16 @@
     return JSON.parse(JSON.stringify(o));
   }
 
-  function call(fn, args) {
-    return DEMO ? Demo.call(fn, args || []) : Host.call(fn, args || []);
-  }
+  var call = window.ADHostWatch.create({
+    call: function (fn, args) {
+      return DEMO ? Demo.call(fn, args || []) : Host.call(fn, args || []);
+    },
+    onChange: function (slow) {
+      $('slow-note').classList.toggle('hidden', !slow);
+      log(slow ? 'Premiere ne répond pas aux scripts.' : 'Premiere répond à nouveau.');
+    },
+    delayMs: SLOW_MS
+  });
 
   // ------------------------------------------------------------------ fichiers
 
